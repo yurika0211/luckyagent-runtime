@@ -16,3 +16,7 @@ type Snapshot = sandbox.Snapshot
 
 var SnapshotFromContext = sandbox.SnapshotFromContext
 var WithSnapshot = sandbox.WithSnapshot
+
+const ModeUnknown = sandbox.ModeUnknown
+
+var ErrModeNotAuthorized = sandbox.ErrModeNotAuthorized
