@@ -58,6 +58,19 @@ func (ErrUploadDisabled) Error() string {
 	return "behavior: upload grant is off"
 }
 
+// ErrModelRejected is a definite model refusal. The batch becomes rejected.
+// Any other Recognize error leaves the batch processing for recovery.
+type ErrModelRejected struct {
+	Reason string
+}
+
+func (e ErrModelRejected) Error() string {
+	if e.Reason == "" {
+		return "behavior: model rejected the batch"
+	}
+	return "behavior: model rejected the batch: " + e.Reason
+}
+
 // ErrGrantRevoked means the batch was sealed under a grant generation that is
 // no longer current.
 type ErrGrantRevoked struct {
@@ -122,6 +135,13 @@ func (s *Store) Publish(ctx context.Context, grant Grant, model Model, batch Beh
 	}
 	result, err := model.Recognize(ctx, batch)
 	if err != nil {
+		// An unknown model result stays processing so RecoverProcessing can
+		// return it to sealed after the claim deadline. A definite rejection
+		// ends the batch and must not be retried.
+		var rejected ErrModelRejected
+		if errors.As(err, &rejected) {
+			_ = s.RejectBatch(ctx, batch.BatchID, rejected.Reason)
+		}
 		return false, err
 	}
 	after, err := s.authorizationNow(ctx, grant, batch.ScopeID)
@@ -143,18 +163,24 @@ func (s *Store) Publish(ctx context.Context, grant Grant, model Model, batch Beh
 	result.Seq = batch.Seq
 	result.SourceBatchID = batch.BatchID
 	result.ScopeID = batch.ScopeID
-	result.GrantGeneration = after.generation
+	result.GrantGeneration = batch.GrantGeneration
 	if strings.TrimSpace(result.SnapshotID) == "" {
 		release()
 		return false, fmt.Errorf("behavior: snapshot_id is required")
 	}
 	if !result.ValidUntil.After(after.now) {
-		release()
+		_, _ = s.db.ExecContext(ctx, `
+			UPDATE behavior_batches SET state = ? WHERE batch_id = ? AND state = ?`,
+			BatchExpired, batch.BatchID, BatchProcessing)
 		return false, fmt.Errorf("behavior: snapshot is already expired")
 	}
-	published, err = s.casPublish(ctx, result)
+	published, err = s.casPublish(ctx, result, batch, after)
 	if err != nil {
-		release()
+		var revoked ErrGrantRevoked
+		var upload ErrUploadDisabled
+		if errors.As(err, &revoked) || errors.As(err, &upload) {
+			release()
+		}
 	}
 	return published, err
 }
@@ -202,12 +228,52 @@ func (s *Store) claimProcessing(ctx context.Context, batchID string) (bool, erro
 	return n == 1, err
 }
 
-func (s *Store) casPublish(ctx context.Context, snap IntentSnapshot) (bool, error) {
+func (s *Store) casPublish(ctx context.Context, snap IntentSnapshot, batch BehaviorBatch, after authNow) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	var stored BehaviorBatch
+	err = tx.QueryRowContext(ctx, `
+		SELECT batch_id, seq, scope_id, device_id, source, state, grant_generation
+		FROM behavior_batches WHERE batch_id = ?`, batch.BatchID).Scan(
+		&stored.BatchID, &stored.Seq, &stored.ScopeID, &stored.DeviceID, &stored.Source,
+		&stored.State, &stored.GrantGeneration)
+	if err != nil {
+		return false, err
+	}
+	if stored.State != BatchProcessing || stored.ScopeID != batch.ScopeID || stored.Seq != batch.Seq ||
+		stored.DeviceID != batch.DeviceID || stored.Source != batch.Source ||
+		stored.GrantGeneration != batch.GrantGeneration {
+		return false, ErrGrantRevoked{Batch: batch.GrantGeneration, Current: stored.GrantGeneration}
+	}
+	var live uint64
+	var authorized, paused int
+	err = tx.QueryRowContext(ctx, `
+		SELECT generation, authorized, paused FROM behavior_grants
+		WHERE scope_id = ? AND source = ? AND device_id = ?`,
+		stored.ScopeID, stored.Source, deviceKey(stored.DeviceID)).Scan(&live, &authorized, &paused)
+	if errors.Is(err, sql.ErrNoRows) || live != stored.GrantGeneration || authorized != 1 || paused != 0 {
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+		return false, ErrGrantRevoked{Batch: stored.GrantGeneration, Current: live}
+	}
+	if !after.upload {
+		return false, ErrUploadDisabled{}
+	}
+	var members int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM behavior_events
+		WHERE batch_id = ? AND scope_id = ? AND device_id = ? AND source = ? AND grant_generation = ?`,
+		stored.BatchID, stored.ScopeID, stored.DeviceID, stored.Source, stored.GrantGeneration).Scan(&members); err != nil {
+		return false, err
+	}
+	if members != len(batch.EventIDs) {
+		return false, fmt.Errorf("behavior: batch %s events no longer match its grant", stored.BatchID)
+	}
 
 	var current sql.NullInt64
 	err = tx.QueryRowContext(ctx, `

@@ -105,6 +105,10 @@ type Config struct {
 	// Proactive 配置
 	Proactive ProactiveConfig `json:"proactive,omitempty"`
 
+	// Behavior is the proactive collection pipeline. It is separate from the
+	// estimator controller. A save and reload must keep every field below.
+	Behavior BehaviorConfig `json:"behavior,omitempty"`
+
 	// Tool runtime configuration.
 	Tools ToolsConfig `json:"tools,omitempty"`
 
@@ -537,6 +541,21 @@ type AutonomyRecoveryConfig struct {
 	RetryMaxSeconds     int   `json:"retry_max_seconds,omitempty"`
 	MaxSlices           int   `json:"max_slices,omitempty"`
 	MaxTotalSeconds     int   `json:"max_total_seconds,omitempty"`
+}
+
+// BehaviorConfig is the collection pipeline. Pointer fields stay nil when the
+// JSON omits them, so a reload does not turn "unset" into zero.
+type BehaviorConfig struct {
+	Enabled                  bool   `json:"enabled,omitempty"`
+	BatchSize                *int   `json:"batch_size,omitempty"`
+	EventTTLSeconds          *int64 `json:"event_ttl_seconds,omitempty"`
+	IntentValidSeconds       *int64 `json:"intent_valid_seconds,omitempty"`
+	TaskValiditySeconds      *int64 `json:"task_validity_seconds,omitempty"`
+	DailyTokenLimit          *int   `json:"daily_token_limit,omitempty"`
+	BackgroundMaxConcurrency *int   `json:"background_max_concurrency,omitempty"`
+	ScopeID                  string `json:"scope_id,omitempty"`
+	UploadEnabled            bool   `json:"upload_enabled,omitempty"`
+	Model                    string `json:"model,omitempty"`
 }
 
 // ProactiveConfig controls the proactive state estimator and gate. It is
@@ -1140,6 +1159,7 @@ func DefaultConfig() *Config {
 				"prefer_lightweight_tasks",
 			},
 		},
+		Behavior: BehaviorConfig{Enabled: false},
 		Tools: ToolsConfig{
 			Filesystem: FilesystemToolConfig{AllowedWriteRoots: []string{}},
 			ComputerUse: ComputerUseToolConfig{

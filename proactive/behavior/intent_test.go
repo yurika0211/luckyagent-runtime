@@ -125,7 +125,7 @@ func TestRevokedGrantDoesNotPublish(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 5, 3, 0, 0, 0, time.UTC)
 	batch := sealN(t, store, "user-1", 1, 1, now)
-	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 2, true, false, now.Format(time.RFC3339)); err != nil {
+	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 2, false, true, now.Format(time.RFC3339)); err != nil {
 		t.Fatal(err)
 	}
 	model := &scriptedModel{next: []IntentSnapshot{freshSnap("nope", now)}}

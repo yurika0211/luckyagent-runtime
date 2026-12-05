@@ -47,13 +47,14 @@ type Probe interface {
 // eligible for storage, and only after Filter.Accept. AppID is the real
 // application identity used by the sensitive-app filter. It is not a SourceKind.
 type Observation struct {
-	EventID    string
-	DeviceID   string
-	Source     SourceKind
-	AppID      string
-	Summary    string
-	ScopeID    string
-	ObservedAt time.Time
+	EventID         string
+	DeviceID        string
+	Source          SourceKind
+	AppID           string
+	Summary         string
+	ScopeID         string
+	ObservedAt      time.Time
+	GrantGeneration uint64
 }
 
 // Collector writes sanitized events only for sources the stored grant still
@@ -140,7 +141,8 @@ func (c *Collector) Record(ctx context.Context, obs Observation, now time.Time) 
 	event := BehaviorEvent{
 		EventID: obs.EventID, DeviceID: deviceKey(obs.DeviceID), Source: string(obs.Source),
 		AppID: obs.AppID, ScopeID: obs.ScopeID, Summary: obs.Summary,
-		ObservedAt: obs.ObservedAt, ReceivedAt: now, ExpiresAt: now.Add(c.ttl),
+		GrantGeneration: obs.GrantGeneration,
+		ObservedAt:      obs.ObservedAt, ReceivedAt: now, ExpiresAt: now.Add(c.ttl),
 	}
 	if ok, _ := c.filter.Accept(event); !ok {
 		return false, nil

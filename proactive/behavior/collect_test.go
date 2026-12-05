@@ -179,7 +179,26 @@ func TestDifferentSourcesDoNotShareAGenerationInOneBatch(t *testing.T) {
 	if _, err := store.InsertEvent(ctx, title); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Seal(ctx, "user-1", 2, now); err == nil {
-		t.Fatal("different sources sealed one batch")
+	other := eventAt("other-own", now.Add(2*time.Second), now.Add(time.Hour))
+	other.Source = string(SourceOwnFocus)
+	other.GrantGeneration = 1
+	if _, err := store.InsertEvent(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := store.Seal(ctx, "user-1", 2, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if batch.Source != string(SourceOwnFocus) || len(batch.EventIDs) != 2 {
+		t.Fatalf("own_focus events were mixed or dropped: %+v", batch)
+	}
+	for _, id := range batch.EventIDs {
+		if id == "title" {
+			t.Fatal("window title joined the own_focus batch")
+		}
+	}
+	left, err := store.OpenCount(ctx, "user-1", now)
+	if err != nil || left != 1 {
+		t.Fatalf("title event should stay open, open=%d err=%v", left, err)
 	}
 }

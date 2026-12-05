@@ -61,6 +61,19 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	for _, column := range []string{"device_id", "source"} {
+		var present int
+		if err := s.db.QueryRow(`
+			SELECT COUNT(*) FROM pragma_table_info('behavior_batches') WHERE name = ?`, column).Scan(&present); err != nil {
+			return err
+		}
+		if present == 0 {
+			stmt := fmt.Sprintf(`ALTER TABLE behavior_batches ADD COLUMN %s TEXT NOT NULL DEFAULT ''`, column)
+			if _, err := s.db.Exec(stmt); err != nil {
+				return err
+			}
+		}
+	}
 	var appID int
 	if err := s.db.QueryRow(`
 		SELECT COUNT(*) FROM pragma_table_info('behavior_events') WHERE name = 'app_id'`).Scan(&appID); err != nil {
@@ -137,6 +150,8 @@ func (s *Store) init() error {
 			batch_id TEXT PRIMARY KEY,
 			seq INTEGER NOT NULL,
 			scope_id TEXT NOT NULL,
+			device_id TEXT NOT NULL DEFAULT '',
+			source TEXT NOT NULL DEFAULT '',
 			state TEXT NOT NULL,
 			grant_generation INTEGER NOT NULL DEFAULT 0,
 			sealed_at TEXT NOT NULL,
@@ -256,6 +271,12 @@ func (s *Store) InsertAuthorized(ctx context.Context, event BehaviorEvent) (bool
 	if err != nil {
 		return false, err
 	}
+	// A delayed observation carries the generation it was collected under.
+	// Re-authorization must not relabel that row as the new generation.
+	// An observation with no generation is collected now and takes the stored one.
+	if event.GrantGeneration != 0 && event.GrantGeneration != generation {
+		return false, nil
+	}
 	event.GrantGeneration = generation
 	inserted, err := insertEvent(ctx, tx, event)
 	if err != nil || !inserted {
@@ -297,30 +318,40 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT event_id, source, grant_generation FROM behavior_events
+		SELECT event_id, device_id, source, grant_generation FROM behavior_events
 		WHERE scope_id = ? AND batch_id IS NULL AND expires_at > ?
-		ORDER BY received_at, event_id
-		LIMIT ?`, scopeID, utc(now), n)
+		ORDER BY received_at, event_id`, scopeID, utc(now))
 	if err != nil {
 		return BehaviorBatch{}, err
 	}
-	var ids []string
 	type grantKey struct {
+		device     string
 		source     string
 		generation uint64
 	}
-	seen := map[grantKey]bool{}
-	var grant uint64
+	var chosen grantKey
+	var chosenSet bool
+	var ids []string
+	var pending int
 	for rows.Next() {
-		var id, source string
+		var id, device, source string
 		var generation uint64
-		if err := rows.Scan(&id, &source, &generation); err != nil {
+		if err := rows.Scan(&id, &device, &source, &generation); err != nil {
 			_ = rows.Close()
 			return BehaviorBatch{}, err
 		}
-		seen[grantKey{source, generation}] = true
-		grant = generation
-		ids = append(ids, id)
+		key := grantKey{device: device, source: source, generation: generation}
+		if !chosenSet {
+			chosen = key
+			chosenSet = true
+		}
+		if key != chosen {
+			continue
+		}
+		if len(ids) < n {
+			ids = append(ids, id)
+		}
+		pending++
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -328,11 +359,9 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 	}
 	_ = rows.Close()
 	if len(ids) < n {
-		return BehaviorBatch{}, ErrNotEnoughEvents{Have: len(ids), Need: n}
+		return BehaviorBatch{}, ErrNotEnoughEvents{Have: pending, Need: n}
 	}
-	if len(seen) != 1 {
-		return BehaviorBatch{}, fmt.Errorf("behavior: open events in %s mix source grant generations", scopeID)
-	}
+	grant := chosen.generation
 
 	var seq uint64
 	if err := tx.QueryRowContext(ctx, `
@@ -344,15 +373,17 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 		BatchID:         uuid.NewString(),
 		Seq:             seq,
 		ScopeID:         scopeID,
+		DeviceID:        chosen.device,
+		Source:          chosen.source,
 		State:           BatchSealed,
 		EventIDs:        ids,
 		GrantGeneration: grant,
 		SealedAt:        now.UTC(),
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO behavior_batches (batch_id, seq, scope_id, state, grant_generation, sealed_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		batch.BatchID, batch.Seq, batch.ScopeID, batch.State, batch.GrantGeneration, utc(batch.SealedAt)); err != nil {
+		INSERT INTO behavior_batches (batch_id, seq, scope_id, device_id, source, state, grant_generation, sealed_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		batch.BatchID, batch.Seq, batch.ScopeID, batch.DeviceID, batch.Source, batch.State, batch.GrantGeneration, utc(batch.SealedAt)); err != nil {
 		return BehaviorBatch{}, err
 	}
 	for i, id := range ids {
@@ -381,6 +412,60 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 	return batch, nil
 }
 
+// RejectBatch marks a processing or sealed batch rejected. The events stay
+// attached and are not sealed again. A decided batch is left unchanged.
+func (s *Store) RejectBatch(ctx context.Context, batchID, reason string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE behavior_batches SET state = ?
+		WHERE batch_id = ? AND state IN (?, ?)`,
+		BatchRejected, batchID, BatchSealed, BatchProcessing)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("behavior: batch %s cannot be rejected (%s)", batchID, reason)
+	}
+	return nil
+}
+
+// ExpireBatch marks one batch expired. Later publishes do not call the model.
+func (s *Store) ExpireBatch(ctx context.Context, batchID string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE behavior_batches SET state = ?
+		WHERE batch_id = ? AND state IN (?, ?)`,
+		BatchExpired, batchID, BatchSealed, BatchProcessing)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("behavior: batch %s cannot be expired", batchID)
+	}
+	return nil
+}
+
+// RecoverProcessing moves a processing batch back to sealed when its claim is
+// older than the deadline. A fresh claim is left in processing. The caller
+// passes the deadline; this store does not invent a timeout.
+func (s *Store) RecoverProcessing(ctx context.Context, batchID string, claimedBefore time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE behavior_batches SET state = ?
+		WHERE batch_id = ? AND state = ? AND sealed_at <= ?`,
+		BatchSealed, batchID, BatchProcessing, utc(claimedBefore))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 // OpenCount is the number of unexpired events in scope that are not in a batch.
 func (s *Store) OpenCount(ctx context.Context, scopeID string, now time.Time) (int, error) {
 	var n int
@@ -395,9 +480,9 @@ func (s *Store) OpenCount(ctx context.Context, scopeID string, now time.Time) (i
 func (s *Store) BatchBySeq(ctx context.Context, scopeID string, seq uint64) (BehaviorBatch, bool, error) {
 	var batch BehaviorBatch
 	err := s.db.QueryRowContext(ctx, `
-		SELECT batch_id, seq, scope_id, state, grant_generation, sealed_at
+		SELECT batch_id, seq, scope_id, device_id, source, state, grant_generation, sealed_at
 		FROM behavior_batches WHERE scope_id = ? AND seq = ?`, scopeID, seq).Scan(
-		&batch.BatchID, &batch.Seq, &batch.ScopeID, &batch.State, &batch.GrantGeneration, scanTime(&batch.SealedAt))
+		&batch.BatchID, &batch.Seq, &batch.ScopeID, &batch.DeviceID, &batch.Source, &batch.State, &batch.GrantGeneration, scanTime(&batch.SealedAt))
 	if errors.Is(err, sql.ErrNoRows) {
 		return BehaviorBatch{}, false, nil
 	}

@@ -23,7 +23,7 @@ func openTestStore(t *testing.T) *Store {
 
 func eventAt(id string, received, expires time.Time) BehaviorEvent {
 	return BehaviorEvent{
-		EventID: id, DeviceID: "dev-1", Source: "foreground-app",
+		EventID: id, DeviceID: "local", Source: "own_focus",
 		GrantGeneration: 1, ScopeID: "user-1", Summary: "sanitized " + id,
 		ObservedAt: received, ReceivedAt: received, ExpiresAt: expires,
 	}

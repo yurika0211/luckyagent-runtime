@@ -1,0 +1,200 @@
+package behavior
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yurika0211/luckyagent-runtime/provider"
+)
+
+type recordingProvider struct {
+	content string
+	got     string
+	calls   int
+}
+
+func (p *recordingProvider) Name() string { return "recording" }
+func (p *recordingProvider) Chat(_ context.Context, messages []provider.Message) (*provider.Response, error) {
+	p.calls++
+	if len(messages) > 0 {
+		p.got = messages[0].Content
+	}
+	return &provider.Response{Content: p.content, Model: "recording"}, nil
+}
+func (p *recordingProvider) ChatStream(context.Context, []provider.Message) (<-chan provider.StreamChunk, error) {
+	return nil, nil
+}
+func (p *recordingProvider) Validate() error { return nil }
+
+type fixedContext struct{ lines []ContextLine }
+
+func (f fixedContext) Recent(context.Context, string, int) ([]ContextLine, error) {
+	return f.lines, nil
+}
+
+func TestProviderSeesSanitizedSummaryAndContext(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 21, 0, 0, 0, time.UTC)
+	collector := newCollector(t, store)
+	generation, err := collector.Authorize(ctx, "user-1", SourceOwnFocus, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inserted, err := collector.Record(ctx, Observation{
+		EventID: "focus-real-1", Source: SourceOwnFocus, AppID: "lucky-agent",
+		ScopeID: "user-1", Summary: "LuckyAgent window focused",
+		GrantGeneration: generation, ObservedAt: now,
+	}, now)
+	if err != nil || !inserted {
+		t.Fatalf("record: inserted=%v err=%v", inserted, err)
+	}
+	llm := &recordingProvider{content: `{
+		"project":"desktop","goal":"notice own focus","question":"which window was focused",
+		"confidence":0.9,"evidence":["LuckyAgent window focused"],
+		"acceptance_criteria":["proposal quotes the summary"]
+	}`}
+	model := &ProviderModel{
+		Provider: llm, Store: store, IntentValid: time.Hour, ObservedUntil: now,
+		Context: fixedContext{lines: []ContextLine{{Role: "user", Text: "keep the build green"}}},
+	}
+	size := 1
+	ttl := time.Hour
+	valid := time.Hour
+	task := time.Hour
+	tokens := 1000
+	conc := 1
+	controller, err := NewController(store, Settings{
+		Enabled: true, BatchSize: &size, EventTTL: &ttl, IntentValid: &valid,
+		TaskValidity: &task, DailyTokenLimit: &tokens, BackgroundMaxConcurrency: &conc,
+	}, model, model.Context, true, "user-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller.now = func() time.Time { return now }
+	if err := controller.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if llm.calls != 1 {
+		t.Fatalf("provider calls = %d", llm.calls)
+	}
+	if !strings.Contains(llm.got, "LuckyAgent window focused") || !strings.Contains(llm.got, "keep the build green") {
+		t.Fatalf("provider did not receive summary and context:\n%s", llm.got)
+	}
+	if strings.Contains(llm.got, "batch_id") {
+		t.Fatalf("prompt used the transport id as the intent input:\n%s", llm.got)
+	}
+	latest, ok, err := store.LatestSnapshot(ctx, "user-1", now)
+	if err != nil || !ok {
+		t.Fatalf("snapshot: ok=%v err=%v", ok, err)
+	}
+	proposal, ok, err := store.OpportunityAt(ctx, "user-1", latest.Seq, latest.Intents[0], now)
+	if err != nil || !ok || proposal.ProposalID == "" {
+		t.Fatalf("proposal: %+v ok=%v err=%v", proposal, ok, err)
+	}
+	if len(proposal.Evidence) != 1 || proposal.Evidence[0] != "LuckyAgent window focused" {
+		t.Fatalf("evidence = %#v", proposal.Evidence)
+	}
+	t.Logf("event_id=focus-real-1 batch_id=%s seq=%d snapshot_id=%s proposal_id=%s", latest.SourceBatchID, latest.Seq, latest.SnapshotID, proposal.ProposalID)
+	t.Logf("model_input=%s", llm.got)
+	t.Logf("model_output=%s", llm.content)
+
+	if err := controller.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if llm.calls != 1 {
+		t.Fatalf("idle loop called the model again: %d", llm.calls)
+	}
+}
+
+func TestOldGenerationIsNotRelabeled(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 22, 0, 0, 0, time.UTC)
+	collector := newCollector(t, store)
+	first, err := collector.Authorize(ctx, "user-1", SourceOwnFocus, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := collector.Revoke(ctx, "user-1", SourceOwnFocus, now); err != nil {
+		t.Fatal(err)
+	}
+	second, err := collector.Authorize(ctx, "user-1", SourceOwnFocus, now)
+	if err != nil || second <= first {
+		t.Fatalf("reauthorize = %d err=%v", second, err)
+	}
+	inserted, err := collector.Record(ctx, Observation{
+		EventID: "late", Source: SourceOwnFocus, ScopeID: "user-1",
+		Summary: "LuckyAgent window focused", GrantGeneration: first, ObservedAt: now,
+	}, now)
+	if err != nil || inserted {
+		t.Fatalf("old generation was stored as the new one: inserted=%v err=%v", inserted, err)
+	}
+}
+
+func TestExpiredSnapshotCreatesNoProposal(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 23, 0, 0, 0, time.UTC)
+	batch := sealN(t, store, "user-1", 1, 1, now)
+	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 1, true, false, utc(now)); err != nil {
+		t.Fatal(err)
+	}
+	snap := freshSnap("short", now)
+	snap.ValidUntil = now.Add(time.Minute)
+	snap.Intents[0].AcceptanceCriteria = []string{"done"}
+	model := &scriptedModel{next: []IntentSnapshot{snap}}
+	published, err := store.Publish(ctx, Grant{UploadEnabled: true, Now: func() time.Time { return now }}, model, batch, now)
+	if err != nil || !published {
+		t.Fatal(err)
+	}
+	later := now.Add(2 * time.Minute)
+	proposal, ok, err := store.OpportunityAt(ctx, "user-1", batch.Seq, snap.Intents[0], later)
+	if err != nil || ok || proposal.ProposalID != "" {
+		t.Fatalf("expired snapshot created %+v ok=%v err=%v", proposal, ok, err)
+	}
+}
+
+func TestProcessingRecoversAndRejectionEnds(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 23, 30, 0, 0, time.UTC)
+	batch := sealN(t, store, "user-1", 1, 1, now)
+	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 1, true, false, utc(now)); err != nil {
+		t.Fatal(err)
+	}
+	model := &scriptedModel{fail: true}
+	if _, err := store.Publish(ctx, Grant{UploadEnabled: true, Now: func() time.Time { return now }}, model, batch, now); err == nil {
+		t.Fatal("unknown result returned nil")
+	}
+	reloaded, _, err := store.BatchBySeq(ctx, "user-1", batch.Seq)
+	if err != nil || reloaded.State != BatchProcessing {
+		t.Fatalf("state after unknown = %s err=%v", reloaded.State, err)
+	}
+	ok, err := store.RecoverProcessing(ctx, batch.BatchID, now.Add(time.Minute))
+	if err != nil || !ok {
+		t.Fatalf("recover: ok=%v err=%v", ok, err)
+	}
+	reloaded, _, err = store.BatchBySeq(ctx, "user-1", batch.Seq)
+	if err != nil || reloaded.State != BatchSealed {
+		t.Fatalf("state after recover = %s", reloaded.State)
+	}
+	model.fail = false
+	model.next = nil
+	rejecting := rejectingModel{}
+	if _, err := store.Publish(ctx, Grant{UploadEnabled: true, Now: func() time.Time { return now }}, rejecting, batch, now); err == nil {
+		t.Fatal("rejection returned nil")
+	}
+	reloaded, _, err = store.BatchBySeq(ctx, "user-1", batch.Seq)
+	if err != nil || reloaded.State != BatchRejected {
+		t.Fatalf("state after reject = %s err=%v", reloaded.State, err)
+	}
+}
+
+type rejectingModel struct{}
+
+func (rejectingModel) Recognize(context.Context, BehaviorBatch) (IntentSnapshot, error) {
+	return IntentSnapshot{}, ErrModelRejected{Reason: "not an intent"}
+}

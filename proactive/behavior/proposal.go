@@ -3,10 +3,12 @@ package behavior
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -31,8 +33,28 @@ type ResearchProposal struct {
 // does not insert a second proposal. The open set is the table, not a map the
 // caller can forget to pass.
 func (s *Store) Opportunity(ctx context.Context, scopeID string, seq uint64, intent Intent) (ResearchProposal, bool, error) {
+	return s.OpportunityAt(ctx, scopeID, seq, intent, time.Time{})
+}
+
+// OpportunityAt is Opportunity at a caller clock. A zero now uses the wall clock.
+// An expired snapshot for that seq creates no proposal.
+func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, intent Intent, now time.Time) (ResearchProposal, bool, error) {
 	if s == nil || s.db == nil {
 		return ResearchProposal{}, false, errors.New("behavior: store is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var validUntil time.Time
+	err := s.db.QueryRowContext(ctx, `
+		SELECT valid_until FROM intent_snapshots
+		WHERE scope_id = ? AND seq = ?
+		ORDER BY valid_until DESC LIMIT 1`, scopeID, seq).Scan(scanTime(&validUntil))
+	if err == nil && !validUntil.After(now) {
+		return ResearchProposal{}, false, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return ResearchProposal{}, false, err
 	}
 	if intent.Unknown || strings.TrimSpace(intent.Question) == "" || len(intent.Acceptance()) == 0 {
 		return ResearchProposal{}, false, nil

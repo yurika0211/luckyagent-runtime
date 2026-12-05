@@ -13,6 +13,7 @@ const (
 	BatchDecided    = "decided"
 	BatchConsumed   = "consumed"
 	BatchExpired    = "expired"
+	BatchRejected   = "rejected"
 )
 
 // BehaviorEvent is one authorized, sanitized behavior. The summary is the
@@ -36,6 +37,8 @@ type BehaviorBatch struct {
 	BatchID         string
 	Seq             uint64
 	ScopeID         string
+	DeviceID        string
+	Source          string
 	State           string
 	EventIDs        []string
 	GrantGeneration uint64
