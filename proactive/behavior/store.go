@@ -1,0 +1,300 @@
+package behavior
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	_ "github.com/mattn/go-sqlite3"
+)
+
+// Store is the behavior event and batch database. It is a separate file from
+// the dry-run estimator store so the old Gate remains the only proactive
+// execution entry until an explicit cutover.
+type Store struct {
+	db *sql.DB
+}
+
+// Open opens or creates the behavior database. Times are stored as UTC RFC3339.
+func Open(path string) (*Store, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, fmt.Errorf("behavior store path is required")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("create behavior store dir: %w", err)
+	}
+	db, err := sql.Open("sqlite3", path+"?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on")
+	if err != nil {
+		return nil, fmt.Errorf("open behavior sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	store := &Store{db: db}
+	if err := store.init(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *Store) init() error {
+	_, err := s.db.Exec(`
+		CREATE TABLE IF NOT EXISTS behavior_events (
+			event_id TEXT PRIMARY KEY,
+			device_id TEXT NOT NULL,
+			source TEXT NOT NULL,
+			grant_generation INTEGER NOT NULL,
+			scope_id TEXT NOT NULL,
+			summary TEXT NOT NULL,
+			observed_at TEXT NOT NULL,
+			received_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			batch_id TEXT
+		);
+		CREATE TABLE IF NOT EXISTS behavior_batches (
+			batch_id TEXT PRIMARY KEY,
+			seq INTEGER NOT NULL,
+			scope_id TEXT NOT NULL,
+			state TEXT NOT NULL,
+			sealed_at TEXT NOT NULL,
+			UNIQUE (scope_id, seq)
+		);
+		CREATE TABLE IF NOT EXISTS behavior_batch_events (
+			batch_id TEXT NOT NULL,
+			event_id TEXT NOT NULL,
+			position INTEGER NOT NULL,
+			PRIMARY KEY (batch_id, event_id),
+			UNIQUE (event_id)
+		);
+		CREATE INDEX IF NOT EXISTS behavior_events_open
+			ON behavior_events (scope_id, expires_at)
+			WHERE batch_id IS NULL;
+	`)
+	return err
+}
+
+// InsertEvent writes one event. A repeated event_id is a no-op and reports
+// inserted=false. It does not create a second row.
+func (s *Store) InsertEvent(ctx context.Context, event BehaviorEvent) (bool, error) {
+	if err := validateEvent(event); err != nil {
+		return false, err
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO behavior_events (
+			event_id, device_id, source, grant_generation, scope_id, summary,
+			observed_at, received_at, expires_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(event_id) DO NOTHING`,
+		event.EventID,
+		event.DeviceID,
+		event.Source,
+		event.GrantGeneration,
+		event.ScopeID,
+		event.Summary,
+		utc(event.ObservedAt),
+		utc(event.ReceivedAt),
+		utc(event.ExpiresAt),
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// Seal takes the oldest N unexpired, unsealed events in scope and writes one
+// batch plus its seq in the same transaction. Events that expire at or before
+// now are dropped from the open set first and do not count toward N. When
+// fewer than N remain, the transaction rolls back and returns ErrNotEnoughEvents.
+// Events inserted after this call stay unsealed.
+func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) (BehaviorBatch, error) {
+	scopeID = strings.TrimSpace(scopeID)
+	if scopeID == "" {
+		return BehaviorBatch{}, fmt.Errorf("behavior: scope_id is required")
+	}
+	if n <= 0 {
+		return BehaviorBatch{}, fmt.Errorf("behavior: batch size must be positive")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return BehaviorBatch{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM behavior_events
+		WHERE scope_id = ? AND batch_id IS NULL AND expires_at <= ?`,
+		scopeID, utc(now)); err != nil {
+		return BehaviorBatch{}, err
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT event_id FROM behavior_events
+		WHERE scope_id = ? AND batch_id IS NULL AND expires_at > ?
+		ORDER BY received_at, event_id
+		LIMIT ?`, scopeID, utc(now), n)
+	if err != nil {
+		return BehaviorBatch{}, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return BehaviorBatch{}, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return BehaviorBatch{}, err
+	}
+	_ = rows.Close()
+	if len(ids) < n {
+		return BehaviorBatch{}, ErrNotEnoughEvents{Have: len(ids), Need: n}
+	}
+
+	var seq uint64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(seq), 0) + 1 FROM behavior_batches WHERE scope_id = ?`,
+		scopeID).Scan(&seq); err != nil {
+		return BehaviorBatch{}, err
+	}
+	batch := BehaviorBatch{
+		BatchID:  uuid.NewString(),
+		Seq:      seq,
+		ScopeID:  scopeID,
+		State:    BatchSealed,
+		EventIDs: ids,
+		SealedAt: now.UTC(),
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO behavior_batches (batch_id, seq, scope_id, state, sealed_at)
+		VALUES (?, ?, ?, ?, ?)`,
+		batch.BatchID, batch.Seq, batch.ScopeID, batch.State, utc(batch.SealedAt)); err != nil {
+		return BehaviorBatch{}, err
+	}
+	for i, id := range ids {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO behavior_batch_events (batch_id, event_id, position)
+			VALUES (?, ?, ?)`, batch.BatchID, id, i); err != nil {
+			return BehaviorBatch{}, err
+		}
+		res, err := tx.ExecContext(ctx, `
+			UPDATE behavior_events SET batch_id = ?
+			WHERE event_id = ? AND batch_id IS NULL`, batch.BatchID, id)
+		if err != nil {
+			return BehaviorBatch{}, err
+		}
+		changed, err := res.RowsAffected()
+		if err != nil {
+			return BehaviorBatch{}, err
+		}
+		if changed != 1 {
+			return BehaviorBatch{}, fmt.Errorf("behavior: event %s was sealed concurrently", id)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return BehaviorBatch{}, err
+	}
+	return batch, nil
+}
+
+// OpenCount is the number of unexpired events in scope that are not in a batch.
+func (s *Store) OpenCount(ctx context.Context, scopeID string, now time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM behavior_events
+		WHERE scope_id = ? AND batch_id IS NULL AND expires_at > ?`,
+		scopeID, utc(now)).Scan(&n)
+	return n, err
+}
+
+// BatchBySeq reads one sealed batch. The second result is false when absent.
+func (s *Store) BatchBySeq(ctx context.Context, scopeID string, seq uint64) (BehaviorBatch, bool, error) {
+	var batch BehaviorBatch
+	err := s.db.QueryRowContext(ctx, `
+		SELECT batch_id, seq, scope_id, state, sealed_at
+		FROM behavior_batches WHERE scope_id = ? AND seq = ?`, scopeID, seq).Scan(
+		&batch.BatchID, &batch.Seq, &batch.ScopeID, &batch.State, scanTime(&batch.SealedAt))
+	if errors.Is(err, sql.ErrNoRows) {
+		return BehaviorBatch{}, false, nil
+	}
+	if err != nil {
+		return BehaviorBatch{}, false, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT event_id FROM behavior_batch_events
+		WHERE batch_id = ? ORDER BY position`, batch.BatchID)
+	if err != nil {
+		return BehaviorBatch{}, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return BehaviorBatch{}, false, err
+		}
+		batch.EventIDs = append(batch.EventIDs, id)
+	}
+	return batch, true, rows.Err()
+}
+
+func validateEvent(event BehaviorEvent) error {
+	if strings.TrimSpace(event.EventID) == "" {
+		return fmt.Errorf("behavior: event_id is required")
+	}
+	if strings.TrimSpace(event.DeviceID) == "" {
+		return fmt.Errorf("behavior: device_id is required")
+	}
+	if strings.TrimSpace(event.Source) == "" {
+		return fmt.Errorf("behavior: source is required")
+	}
+	if strings.TrimSpace(event.ScopeID) == "" {
+		return fmt.Errorf("behavior: scope_id is required")
+	}
+	if event.ExpiresAt.IsZero() {
+		return fmt.Errorf("behavior: expires_at is required")
+	}
+	return nil
+}
+
+func utc(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+type timeScanner struct {
+	dst *time.Time
+}
+
+func scanTime(dst *time.Time) any { return &timeScanner{dst: dst} }
+
+func (s *timeScanner) Scan(src any) error {
+	text, ok := src.(string)
+	if !ok {
+		b, ok := src.([]byte)
+		if !ok {
+			return fmt.Errorf("behavior: time column has type %T", src)
+		}
+		text = string(b)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		return err
+	}
+	*s.dst = parsed
+	return nil
+}
