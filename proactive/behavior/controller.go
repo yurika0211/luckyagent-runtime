@@ -86,6 +86,16 @@ func (c *Controller) noteOutcome(outcome string) {
 	c.mu.Unlock()
 }
 
+// recordConsume stores the reason on the snapshot. consumed becomes 1 only
+// when the snapshot was applied. visible is set for the current head so an
+// older row cannot replace that result in LastOutcome.
+func (c *Controller) recordConsume(ctx context.Context, snapshotID, reason string, consumed, visible bool) error {
+	if visible {
+		c.noteOutcome(reason)
+	}
+	return c.store.SetConsumeReason(ctx, snapshotID, reason, consumed)
+}
+
 // NewController requires a store, a model, and settings that pass Validate.
 func NewController(store *Store, settings Settings, model Model, source ContextSource, scopeID string) (*Controller, error) {
 	if store == nil {
@@ -346,21 +356,42 @@ func (c *Controller) consumeDecided(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	// Apply the current head before any older row. UnconsumedSnapshots is
+	// ordered by seq, and recording waiting_not_head on an older row used to
+	// leave LastOutcome there even when a later valid head was merged.
+	latest, latestOK, err := c.store.LatestSnapshot(ctx, c.scopeID, now)
+	if err != nil {
+		return err
+	}
+	if latestOK {
+		ordered := make([]IntentSnapshot, 0, len(snaps))
+		var head *IntentSnapshot
+		for i := range snaps {
+			if snaps[i].SnapshotID == latest.SnapshotID {
+				head = &snaps[i]
+				continue
+			}
+			ordered = append(ordered, snaps[i])
+		}
+		if head != nil {
+			snaps = append([]IntentSnapshot{*head}, ordered...)
+		}
+	}
 	for _, snap := range snaps {
+		isHead := latestOK && latest.SnapshotID == snap.SnapshotID
 		if !snap.ValidUntil.After(now) {
-			c.noteOutcome("skipped_expired")
-			_ = c.store.MarkSnapshotConsumed(ctx, snap.SnapshotID)
+			if err := c.recordConsume(ctx, snap.SnapshotID, "skipped_expired", true, isHead); err != nil {
+				return err
+			}
 			continue
 		}
-		latest, ok, err := c.store.LatestSnapshot(ctx, c.scopeID, now)
-		if err != nil {
-			return err
-		}
-		if !ok || latest.SnapshotID != snap.SnapshotID {
+		if !isHead {
 			// An older head is not a control action. Leave it unconsumed so a
 			// later pass can see it if it becomes head again. Do not mark it
 			// consumed: that hid a valid head behind an older row.
-			c.noteOutcome("waiting_not_head")
+			if err := c.recordConsume(ctx, snap.SnapshotID, "waiting_not_head", false, false); err != nil {
+				return err
+			}
 			continue
 		}
 		_, authorized, err := c.store.deviceGrant(ctx, snap.ScopeID, snap.Source, deviceKey(snap.DeviceID))
@@ -368,26 +399,29 @@ func (c *Controller) consumeDecided(ctx context.Context, now time.Time) error {
 			return err
 		}
 		if !authorized {
-			c.noteOutcome("skipped_unauthorized")
+			if err := c.recordConsume(ctx, snap.SnapshotID, "skipped_unauthorized", false, true); err != nil {
+				return err
+			}
 			continue
 		}
 		applied := false
+		reason := ""
 		for _, intent := range snap.Intents {
 			proposal, wrote, err := c.store.OpportunityAt(ctx, snap.ScopeID, snap.Seq, intent, now)
 			if err != nil {
 				return err
 			}
 			if proposal.Outcome != "" {
-				c.noteOutcome(proposal.Outcome)
+				reason = proposal.Outcome
 			}
 			if wrote {
 				applied = true
 			}
 		}
-		if !applied {
-			continue
+		if reason == "" {
+			reason = "not_actionable"
 		}
-		if err := c.store.MarkSnapshotConsumed(ctx, snap.SnapshotID); err != nil {
+		if err := c.recordConsume(ctx, snap.SnapshotID, reason, applied, true); err != nil {
 			return err
 		}
 	}
@@ -450,10 +484,24 @@ func (s *Store) snapshotByID(ctx context.Context, snapshotID string) (IntentSnap
 	return snap, true, nil
 }
 
-// MarkSnapshotConsumed records that the snapshot was considered for a proposal.
+// MarkSnapshotConsumed records that the snapshot was applied. The reason
+// column is left as it was.
 func (s *Store) MarkSnapshotConsumed(ctx context.Context, snapshotID string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE intent_snapshots SET consumed = 1 WHERE snapshot_id = ?`, snapshotID)
+	return err
+}
+
+// SetConsumeReason writes the observable consume result. consumed is 1 only
+// when applied is true. A later pass overwrites an earlier reason.
+func (s *Store) SetConsumeReason(ctx context.Context, snapshotID, reason string, applied bool) error {
+	consumed := 0
+	if applied {
+		consumed = 1
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE intent_snapshots SET consume_reason = ?, consumed = ? WHERE snapshot_id = ?`,
+		reason, consumed, snapshotID)
 	return err
 }
 

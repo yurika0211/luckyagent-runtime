@@ -103,6 +103,10 @@ func (s *Store) migrate() error {
 		{"source", "TEXT NOT NULL DEFAULT ''"},
 		{"device_id", "TEXT NOT NULL DEFAULT ''"},
 		{"consumed", "INTEGER NOT NULL DEFAULT 0"},
+		// consume_reason names why this snapshot was or was not applied.
+		// consumed stays a flag. An empty reason means this process has not
+		// recorded a result yet.
+		{"consume_reason", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		var present int
 		if err := s.db.QueryRow(`
@@ -194,7 +198,8 @@ func (s *Store) init() error {
 			current INTEGER NOT NULL,
 			source TEXT NOT NULL DEFAULT '',
 			device_id TEXT NOT NULL DEFAULT '',
-			consumed INTEGER NOT NULL DEFAULT 0
+			consumed INTEGER NOT NULL DEFAULT 0,
+			consume_reason TEXT NOT NULL DEFAULT ''
 		);
 		CREATE TABLE IF NOT EXISTS intent_snapshot_head (
 			scope_id TEXT PRIMARY KEY,

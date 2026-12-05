@@ -247,6 +247,58 @@ func TestSameIntentKeepsOneProposalAndADifferentIntentAddsAnother(t *testing.T) 
 	if controller.LastOutcome() != OutcomeMerged {
 		t.Fatalf("second same intent outcome = %s", controller.LastOutcome())
 	}
+	// A later authorize bumps the live generation. The current head still
+	// carries the generation it was published with, so it is not merged and
+	// the reason is stored on the row.
+	bumped, err := collector.Authorize(ctx, "user-1", SourceOwnFocus, now.Add(4*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bumped == generation {
+		t.Fatal("second authorize did not raise the grant generation")
+	}
+	if _, err := store.db.Exec(`UPDATE intent_snapshots SET consumed = 0, consume_reason = ''`); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if controller.LastOutcome() != OutcomeUnauthorized {
+		t.Fatalf("superseded grant outcome = %s", controller.LastOutcome())
+	}
+	var grantReason string
+	var grantConsumed int
+	if err := store.db.QueryRow(`
+		SELECT consume_reason, consumed FROM intent_snapshots
+		WHERE snapshot_id = (SELECT snapshot_id FROM intent_snapshot_head)`).Scan(&grantReason, &grantConsumed); err != nil {
+		t.Fatal(err)
+	}
+	if grantReason != OutcomeUnauthorized || grantConsumed != 0 {
+		t.Fatalf("superseded head consume result = %s consumed=%d", grantReason, grantConsumed)
+	}
+	var evidenceBefore string
+	if err := store.db.QueryRow(`SELECT body FROM behavior_proposals`).Scan(&evidenceBefore); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var evidenceAfter string
+	if err := store.db.QueryRow(`SELECT body FROM behavior_proposals`).Scan(&evidenceAfter); err != nil {
+		t.Fatal(err)
+	}
+	if evidenceAfter != evidenceBefore {
+		t.Fatalf("unauthorized pass merged evidence\nbefore %s\nafter %s", evidenceBefore, evidenceAfter)
+	}
+	if _, err := store.db.Exec(`UPDATE behavior_grants SET generation = ? WHERE scope_id = 'user-1'`, generation); err != nil {
+		t.Fatal(err)
+	}
+	// Only the older row stays open. The current head was already merged, and
+	// clearing it would make the next pass report waiting_not_head for seq 1
+	// after the head is applied again.
+	if _, err := store.db.Exec(`UPDATE intent_snapshots SET consumed = 1, consume_reason = ? WHERE seq > 1`, OutcomeMerged); err != nil {
+		t.Fatal(err)
+	}
 	var rows int
 	var body string
 	if err := store.db.QueryRow(`SELECT COUNT(*), body FROM behavior_proposals`).Scan(&rows, &body); err != nil {
@@ -269,14 +321,16 @@ func TestSameIntentKeepsOneProposalAndADifferentIntentAddsAnother(t *testing.T) 
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM behavior_proposals`).Scan(&rows); err != nil || rows != 2 {
 		t.Fatalf("different intent rows=%d err=%v", rows, err)
 	}
-	// An older snapshot is not the head. Consuming again must not add evidence.
-	if _, err := store.db.Exec(`UPDATE intent_snapshots SET consumed = 0 WHERE seq = 1`); err != nil {
+	// The current head and an older row are both unconsumed. Replaying them
+	// must merge the head once and leave the older row without a proposal.
+	if _, err := store.db.Exec(`UPDATE intent_snapshots SET consumed = 0, consume_reason = ''`); err != nil {
 		t.Fatal(err)
 	}
 	before := body
 	if err := store.db.QueryRow(`SELECT body FROM behavior_proposals WHERE snapshot_seq = 1`).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
+	quotesBefore := strings.Count(before, "LuckyAgent window focused")
 	if err := controller.RunOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -284,11 +338,31 @@ func TestSameIntentKeepsOneProposalAndADifferentIntentAddsAnother(t *testing.T) 
 	if err := store.db.QueryRow(`SELECT body FROM behavior_proposals WHERE snapshot_seq = 1`).Scan(&after); err != nil {
 		t.Fatal(err)
 	}
-	if after != before {
+	if after != before || strings.Count(after, "LuckyAgent window focused") != quotesBefore {
 		t.Fatalf("old head changed the proposal\nbefore %s\nafter %s", before, after)
 	}
-	if controller.LastOutcome() != "waiting_not_head" {
-		t.Fatalf("old head outcome = %s", controller.LastOutcome())
+	// The current head is applied first. Replaying it merges nothing new, so
+	// the visible result is merged, not the older row's waiting_not_head.
+	if controller.LastOutcome() != OutcomeMerged {
+		t.Fatalf("repeat consume outcome = %s", controller.LastOutcome())
+	}
+	var storedReason string
+	var storedConsumed int
+	if err := store.db.QueryRow(`SELECT consume_reason, consumed FROM intent_snapshots WHERE seq = 1`).Scan(&storedReason, &storedConsumed); err != nil {
+		t.Fatal(err)
+	}
+	if storedReason != "waiting_not_head" || storedConsumed != 0 {
+		t.Fatalf("stored consume result = %s consumed=%d", storedReason, storedConsumed)
+	}
+	var headReason string
+	var headConsumed int
+	if err := store.db.QueryRow(`
+		SELECT consume_reason, consumed FROM intent_snapshots
+		WHERE snapshot_id = (SELECT snapshot_id FROM intent_snapshot_head)`).Scan(&headReason, &headConsumed); err != nil {
+		t.Fatal(err)
+	}
+	if headReason != OutcomeMerged || headConsumed != 1 {
+		t.Fatalf("current head consume result = %s consumed=%d", headReason, headConsumed)
 	}
 }
 
@@ -358,9 +432,16 @@ func TestDecidedSnapshotSurvivesRestartIntoAProposal(t *testing.T) {
 	if llm.calls != callsBefore {
 		t.Fatalf("restart called the model again: %d -> %d", callsBefore, llm.calls)
 	}
-	var proposalID string
+	var proposalID, reason string
+	var consumed int
 	if err := reopened.db.QueryRow(`SELECT proposal_id FROM behavior_proposals`).Scan(&proposalID); err != nil || proposalID == "" {
 		t.Fatalf("restart did not consume the decided snapshot: %v last=%v", err, again.LastError())
+	}
+	if err := reopened.db.QueryRow(`SELECT consume_reason, consumed FROM intent_snapshots`).Scan(&reason, &consumed); err != nil {
+		t.Fatal(err)
+	}
+	if reason != OutcomeCreated || consumed != 1 {
+		t.Fatalf("restart consume result = %s consumed=%d", reason, consumed)
 	}
 }
 
