@@ -32,12 +32,13 @@ type BehaviorEvent struct {
 // BehaviorBatch is a sealed group of exactly N events. Seq is assigned in
 // the same transaction that seals the batch.
 type BehaviorBatch struct {
-	BatchID  string
-	Seq      uint64
-	ScopeID  string
-	State    string
-	EventIDs []string
-	SealedAt time.Time
+	BatchID         string
+	Seq             uint64
+	ScopeID         string
+	State           string
+	EventIDs        []string
+	GrantGeneration uint64
+	SealedAt        time.Time
 }
 
 // ErrNotEnoughEvents means the caller asked to seal before N unexpired

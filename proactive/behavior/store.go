@@ -40,7 +40,28 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := store.migrate(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return store, nil
+}
+
+// migrate adds columns introduced after the first behavior schema. CREATE
+// TABLE IF NOT EXISTS does not alter a database that already exists.
+func (s *Store) migrate() error {
+	var found int
+	if err := s.db.QueryRow(`
+		SELECT COUNT(*) FROM pragma_table_info('behavior_batches')
+		WHERE name = 'grant_generation'`).Scan(&found); err != nil {
+		return err
+	}
+	if found == 0 {
+		if _, err := s.db.Exec(`ALTER TABLE behavior_batches ADD COLUMN grant_generation INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
@@ -69,8 +90,26 @@ func (s *Store) init() error {
 			seq INTEGER NOT NULL,
 			scope_id TEXT NOT NULL,
 			state TEXT NOT NULL,
+			grant_generation INTEGER NOT NULL DEFAULT 0,
 			sealed_at TEXT NOT NULL,
 			UNIQUE (scope_id, seq)
+		);
+		CREATE TABLE IF NOT EXISTS intent_snapshots (
+			snapshot_id TEXT PRIMARY KEY,
+			seq INTEGER NOT NULL,
+			source_batch_id TEXT NOT NULL,
+			scope_id TEXT NOT NULL,
+			body TEXT NOT NULL,
+			observed_until TEXT NOT NULL,
+			valid_until TEXT NOT NULL,
+			authorization_scope TEXT NOT NULL,
+			grant_generation INTEGER NOT NULL,
+			current INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS intent_snapshot_head (
+			scope_id TEXT PRIMARY KEY,
+			seq INTEGER NOT NULL,
+			snapshot_id TEXT NOT NULL
 		);
 		CREATE TABLE IF NOT EXISTS behavior_batch_events (
 			batch_id TEXT NOT NULL,
@@ -142,7 +181,7 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 	}
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT event_id FROM behavior_events
+		SELECT event_id, grant_generation FROM behavior_events
 		WHERE scope_id = ? AND batch_id IS NULL AND expires_at > ?
 		ORDER BY received_at, event_id
 		LIMIT ?`, scopeID, utc(now), n)
@@ -150,12 +189,19 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 		return BehaviorBatch{}, err
 	}
 	var ids []string
+	var grant uint64
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var generation uint64
+		if err := rows.Scan(&id, &generation); err != nil {
 			_ = rows.Close()
 			return BehaviorBatch{}, err
 		}
+		if len(ids) > 0 && generation != grant {
+			_ = rows.Close()
+			return BehaviorBatch{}, fmt.Errorf("behavior: open events in %s mix grant generations", scopeID)
+		}
+		grant = generation
 		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
@@ -174,17 +220,18 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 		return BehaviorBatch{}, err
 	}
 	batch := BehaviorBatch{
-		BatchID:  uuid.NewString(),
-		Seq:      seq,
-		ScopeID:  scopeID,
-		State:    BatchSealed,
-		EventIDs: ids,
-		SealedAt: now.UTC(),
+		BatchID:         uuid.NewString(),
+		Seq:             seq,
+		ScopeID:         scopeID,
+		State:           BatchSealed,
+		EventIDs:        ids,
+		GrantGeneration: grant,
+		SealedAt:        now.UTC(),
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO behavior_batches (batch_id, seq, scope_id, state, sealed_at)
-		VALUES (?, ?, ?, ?, ?)`,
-		batch.BatchID, batch.Seq, batch.ScopeID, batch.State, utc(batch.SealedAt)); err != nil {
+		INSERT INTO behavior_batches (batch_id, seq, scope_id, state, grant_generation, sealed_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		batch.BatchID, batch.Seq, batch.ScopeID, batch.State, batch.GrantGeneration, utc(batch.SealedAt)); err != nil {
 		return BehaviorBatch{}, err
 	}
 	for i, id := range ids {
@@ -227,9 +274,9 @@ func (s *Store) OpenCount(ctx context.Context, scopeID string, now time.Time) (i
 func (s *Store) BatchBySeq(ctx context.Context, scopeID string, seq uint64) (BehaviorBatch, bool, error) {
 	var batch BehaviorBatch
 	err := s.db.QueryRowContext(ctx, `
-		SELECT batch_id, seq, scope_id, state, sealed_at
+		SELECT batch_id, seq, scope_id, state, grant_generation, sealed_at
 		FROM behavior_batches WHERE scope_id = ? AND seq = ?`, scopeID, seq).Scan(
-		&batch.BatchID, &batch.Seq, &batch.ScopeID, &batch.State, scanTime(&batch.SealedAt))
+		&batch.BatchID, &batch.Seq, &batch.ScopeID, &batch.State, &batch.GrantGeneration, scanTime(&batch.SealedAt))
 	if errors.Is(err, sql.ErrNoRows) {
 		return BehaviorBatch{}, false, nil
 	}
