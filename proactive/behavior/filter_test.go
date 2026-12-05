@@ -53,7 +53,7 @@ func TestSensitiveAppIsDroppedWhole(t *testing.T) {
 	now := time.Date(2026, 12, 5, 7, 0, 0, 0, time.UTC)
 	filter := &Filter{SensitiveApps: map[string]bool{"keepassxc": true}}
 	event := eventAt("vault", now, now.Add(time.Hour))
-	event.Source = "KeePassXC"
+	event.AppID = "KeePassXC"
 	event.Summary = "editing an entry"
 	inserted, reason, err := store.InsertFiltered(ctx, filter, event)
 	if err != nil || inserted || reason != DropSensitiveApp {

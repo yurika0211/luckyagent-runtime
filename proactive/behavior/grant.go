@@ -1,0 +1,164 @@
+package behavior
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// SetGrant writes the only stored authorization for one scope, source, and
+// device. A restart and another process read this row. A process-local map
+// is not authority. Same-generation updates change pause and upload only.
+func (s *Store) SetGrant(ctx context.Context, scopeID, source string, generation uint64, authorized, paused bool, now string) error {
+	return s.SetDeviceGrant(ctx, scopeID, source, "", generation, authorized, paused, now)
+}
+
+// SetDeviceGrant writes one device's grant. An empty deviceID is the grant
+// shared by devices that have not been named.
+func (s *Store) SetDeviceGrant(ctx context.Context, scopeID, source, deviceID string, generation uint64, authorized, paused bool, now string) error {
+	scopeID = strings.TrimSpace(scopeID)
+	source = strings.TrimSpace(source)
+	deviceID = strings.TrimSpace(deviceID)
+	if scopeID == "" || source == "" {
+		return fmt.Errorf("behavior: grant scope and source are required")
+	}
+	auth, pause := 0, 0
+	if authorized {
+		auth = 1
+	}
+	if paused {
+		pause = 1
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO behavior_grants (scope_id, source, device_id, generation, authorized, paused, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(scope_id, source, device_id) DO UPDATE SET
+			authorized = excluded.authorized,
+			paused = excluded.paused,
+			updated_at = excluded.updated_at
+		WHERE behavior_grants.generation = excluded.generation`,
+		scopeID, source, deviceID, generation, auth, pause, now)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("behavior: grant generation %d for %s/%s does not match the stored row", generation, scopeID, source)
+	}
+	return nil
+}
+
+// GrantGeneration returns the local device's stored generation. authorized is
+// false when the row is missing, paused, or explicitly unauthorized. An empty
+// source reads the maximum generation across sources on that device and is
+// authorized only when every one of those sources is authorized and unpaused.
+// Another device's grant is not included.
+func (s *Store) GrantGeneration(ctx context.Context, scopeID, source string) (uint64, bool, error) {
+	device := deviceKey("")
+	if strings.TrimSpace(source) != "" {
+		return s.deviceGrant(ctx, scopeID, source, device)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT generation, authorized, paused FROM behavior_grants
+		WHERE scope_id = ? AND device_id = ?`, scopeID, device)
+	if err != nil {
+		return 0, false, err
+	}
+	defer rows.Close()
+	var max uint64
+	var any bool
+	ok := true
+	for rows.Next() {
+		var generation uint64
+		var authorized, paused int
+		if err := rows.Scan(&generation, &authorized, &paused); err != nil {
+			return 0, false, err
+		}
+		any = true
+		if generation > max {
+			max = generation
+		}
+		if authorized != 1 || paused != 0 {
+			ok = false
+		}
+	}
+	return max, any && ok, rows.Err()
+}
+
+func (s *Store) deviceGrant(ctx context.Context, scopeID, source, deviceID string) (uint64, bool, error) {
+	var generation uint64
+	var authorized, paused int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT generation, authorized, paused FROM behavior_grants
+		WHERE scope_id = ? AND source = ? AND device_id = ?`,
+		scopeID, source, strings.TrimSpace(deviceID)).Scan(&generation, &authorized, &paused)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return generation, authorized == 1 && paused == 0, nil
+}
+
+// BumpGrant raises the stored generation by one and applies authorized/paused
+// in the same transaction. The returned generation is the new stored value.
+func (s *Store) BumpGrant(ctx context.Context, scopeID, source string, authorized, paused bool, now string) (uint64, error) {
+	return s.bumpDeviceGrant(ctx, nil, scopeID, source, "", authorized, paused, now)
+}
+
+func (s *Store) bumpDeviceGrant(ctx context.Context, tx *sql.Tx, scopeID, source, deviceID string, authorized, paused bool, now string) (uint64, error) {
+	own := tx == nil
+	committed := false
+	if own {
+		var err error
+		tx, err = s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return 0, err
+		}
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+	}
+	var current uint64
+	err := tx.QueryRowContext(ctx, `
+		SELECT generation FROM behavior_grants
+		WHERE scope_id = ? AND source = ? AND device_id = ?`,
+		scopeID, source, deviceID).Scan(&current)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	next := current + 1
+	auth, pause := 0, 0
+	if authorized {
+		auth = 1
+	}
+	if paused {
+		pause = 1
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO behavior_grants (scope_id, source, device_id, generation, authorized, paused, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(scope_id, source, device_id) DO UPDATE SET
+			generation = excluded.generation,
+			authorized = excluded.authorized,
+			paused = excluded.paused,
+			updated_at = excluded.updated_at`,
+		scopeID, source, deviceID, next, auth, pause, now); err != nil {
+		return 0, err
+	}
+	if own {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		committed = true
+	}
+	return next, nil
+}

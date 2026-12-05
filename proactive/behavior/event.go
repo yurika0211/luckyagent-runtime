@@ -21,6 +21,7 @@ type BehaviorEvent struct {
 	EventID         string
 	DeviceID        string
 	Source          string
+	AppID           string
 	GrantGeneration uint64
 	ScopeID         string
 	Summary         string

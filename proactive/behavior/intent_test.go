@@ -74,7 +74,10 @@ func TestOlderSeqDoesNotReplaceThePublishedSnapshot(t *testing.T) {
 	now := time.Date(2026, 12, 5, 1, 0, 0, 0, time.UTC)
 	first := sealN(t, store, "user-1", 1, 1, now)
 	second := sealN(t, store, "user-1", 1, 1, now.Add(time.Second))
-	grant := Grant{Generation: 1, UploadEnabled: true}
+	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 1, true, false, now.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	grant := Grant{UploadEnabled: true, Now: func() time.Time { return now }}
 	model := &scriptedModel{next: []IntentSnapshot{freshSnap("snap-2", now), freshSnap("snap-1", now)}}
 
 	published, err := store.Publish(ctx, grant, model, second, now)
@@ -96,7 +99,10 @@ func TestRepeatingABatchPublishesOnce(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)
 	batch := sealN(t, store, "user-1", 1, 1, now)
-	grant := Grant{Generation: 1, UploadEnabled: true}
+	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 1, true, false, now.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	grant := Grant{UploadEnabled: true, Now: func() time.Time { return now }}
 	model := &scriptedModel{next: []IntentSnapshot{freshSnap("same", now), freshSnap("same", now)}}
 
 	if published, err := store.Publish(ctx, grant, model, batch, now); err != nil || !published {
@@ -119,8 +125,11 @@ func TestRevokedGrantDoesNotPublish(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 5, 3, 0, 0, 0, time.UTC)
 	batch := sealN(t, store, "user-1", 1, 1, now)
+	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 2, true, false, now.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
 	model := &scriptedModel{next: []IntentSnapshot{freshSnap("nope", now)}}
-	published, err := store.Publish(ctx, Grant{Generation: 2, UploadEnabled: true}, model, batch, now)
+	published, err := store.Publish(ctx, Grant{UploadEnabled: true}, model, batch, now)
 	if published || !errors.As(err, new(ErrGrantRevoked)) {
 		t.Fatalf("revoked grant: published=%v err=%v", published, err)
 	}
@@ -137,8 +146,11 @@ func TestIdleLoopCallsTheModelOncePerSealedBatch(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		sealed = append(sealed, sealN(t, store, "user-1", 1, 1, now.Add(time.Duration(i)*time.Second)))
 	}
+	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 1, true, false, now.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
 	model := &scriptedModel{next: []IntentSnapshot{freshSnap("a", now), freshSnap("b", now)}}
-	grant := Grant{Generation: 1, UploadEnabled: true, BudgetAllow: func(string, uint64) error { return nil }}
+	grant := Grant{UploadEnabled: true, Now: func() time.Time { return now }, BudgetAllow: func(string, uint64) error { return nil }}
 	for tick := 0; tick < 5; tick++ {
 		for _, batch := range sealed {
 			if _, err := store.Publish(ctx, grant, model, batch, now); err != nil {
@@ -156,8 +168,11 @@ func TestUploadOffSendsNothing(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 5, 5, 0, 0, 0, time.UTC)
 	batch := sealN(t, store, "user-1", 1, 1, now)
+	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 1, true, false, now.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
 	model := &scriptedModel{next: []IntentSnapshot{freshSnap("remote", now)}}
-	published, err := store.Publish(ctx, Grant{Generation: 1, UploadEnabled: false}, model, batch, now)
+	published, err := store.Publish(ctx, Grant{UploadEnabled: false}, model, batch, now)
 	if published || !errors.As(err, new(ErrUploadDisabled)) {
 		t.Fatalf("upload off: published=%v err=%v", published, err)
 	}

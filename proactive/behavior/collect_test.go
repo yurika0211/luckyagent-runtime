@@ -2,6 +2,7 @@ package behavior
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -10,12 +11,28 @@ type fixedProbe struct{ report PlatformReport }
 
 func (p fixedProbe) Report(context.Context) (PlatformReport, error) { return p.report, nil }
 
+func newCollector(t *testing.T, store *Store) *Collector {
+	t.Helper()
+	c, err := NewCollector(store, &Filter{}, fixedProbe{}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestNilFilterIsRejected(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := NewCollector(store, nil, fixedProbe{}, time.Hour); err == nil {
+		t.Fatal("nil filter was accepted")
+	}
+}
+
 func TestUnauthorizedSourceWritesNothing(t *testing.T) {
 	store := openTestStore(t)
-	c := NewCollector(store, &Filter{}, fixedProbe{}, time.Hour)
+	c := newCollector(t, store)
 	now := time.Date(2026, 12, 5, 8, 0, 0, 0, time.UTC)
 	inserted, err := c.Record(context.Background(), Observation{
-		EventID: "e", DeviceID: "d", Source: SourceOwnFocus, GrantGeneration: 1,
+		EventID: "e", DeviceID: "d", Source: SourceOwnFocus,
 		ScopeID: "user-1", Summary: "focused", ObservedAt: now,
 	}, now)
 	if err != nil || inserted {
@@ -32,12 +49,17 @@ func TestUnauthorizedSourceWritesNothing(t *testing.T) {
 
 func TestPauseWritesNothing(t *testing.T) {
 	store := openTestStore(t)
-	c := NewCollector(store, &Filter{}, fixedProbe{}, time.Hour)
-	generation := c.Authorize(SourceOwnFocus)
-	c.Pause(SourceOwnFocus)
+	c := newCollector(t, store)
+	ctx := context.Background()
 	now := time.Date(2026, 12, 5, 8, 0, 0, 0, time.UTC)
-	inserted, err := c.Record(context.Background(), Observation{
-		EventID: "e", DeviceID: "d", Source: SourceOwnFocus, GrantGeneration: generation,
+	if _, err := c.Authorize(ctx, "user-1", SourceOwnFocus, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Pause(ctx, "user-1", SourceOwnFocus, now); err != nil {
+		t.Fatal(err)
+	}
+	inserted, err := c.Record(ctx, Observation{
+		EventID: "e", DeviceID: "d", Source: SourceOwnFocus,
 		ScopeID: "user-1", Summary: "focused", ObservedAt: now,
 	}, now)
 	if err != nil || inserted {
@@ -45,24 +67,27 @@ func TestPauseWritesNothing(t *testing.T) {
 	}
 }
 
-func TestRevokeRejectsTheOldGenerationAndDropsUnconsumed(t *testing.T) {
+func TestRevokeRejectsNewEventsAndDropsUnconsumed(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
-	c := NewCollector(store, &Filter{}, fixedProbe{}, time.Hour)
-	generation := c.Authorize(SourceOwnFocus)
+	c := newCollector(t, store)
 	now := time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)
+	generation, err := c.Authorize(ctx, "user-1", SourceOwnFocus, now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if inserted, err := c.Record(ctx, Observation{
-		EventID: "open", DeviceID: "d", Source: SourceOwnFocus, GrantGeneration: generation,
+		EventID: "open", DeviceID: "", Source: SourceOwnFocus,
 		ScopeID: "user-1", Summary: "focused", ObservedAt: now,
 	}, now); err != nil || !inserted {
 		t.Fatalf("authorized write: inserted=%v err=%v", inserted, err)
 	}
-	next, err := c.Revoke(ctx, SourceOwnFocus)
+	next, err := c.Revoke(ctx, "user-1", SourceOwnFocus, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if next == generation {
-		t.Fatal("revoke did not raise the generation")
+	if next <= generation {
+		t.Fatalf("revoke generation = %d, previous = %d", next, generation)
 	}
 	var rows int
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM behavior_events`).Scan(&rows); err != nil {
@@ -72,48 +97,89 @@ func TestRevokeRejectsTheOldGenerationAndDropsUnconsumed(t *testing.T) {
 		t.Fatalf("unconsumed event survived revoke: %d", rows)
 	}
 	inserted, err := c.Record(ctx, Observation{
-		EventID: "after", DeviceID: "d", Source: SourceOwnFocus, GrantGeneration: generation,
-		ScopeID: "user-1", Summary: "still old", ObservedAt: now,
+		EventID: "after", DeviceID: "", Source: SourceOwnFocus,
+		ScopeID: "user-1", Summary: "still revoked", ObservedAt: now,
 	}, now)
 	if err != nil || inserted {
-		t.Fatalf("old generation after revoke: inserted=%v err=%v", inserted, err)
+		t.Fatalf("record after revoke: inserted=%v err=%v", inserted, err)
+	}
+}
+
+func TestGrantSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "behavior.db")
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 9, 30, 0, 0, time.UTC)
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newCollector(t, store)
+	generation, err := c.Authorize(ctx, "user-1", SourceOwnFocus, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	again := newCollector(t, reopened)
+	got, allowed, err := again.store.GrantGeneration(ctx, "user-1", string(SourceOwnFocus))
+	if err != nil || !allowed || got != generation {
+		t.Fatalf("restart grant = %d allowed=%v err=%v, want %d", got, allowed, err, generation)
+	}
+	inserted, err := again.Record(ctx, Observation{
+		EventID: "after-restart", DeviceID: "", Source: SourceOwnFocus,
+		ScopeID: "user-1", Summary: "focused", ObservedAt: now,
+	}, now)
+	if err != nil || !inserted {
+		t.Fatalf("restart record: inserted=%v err=%v", inserted, err)
 	}
 }
 
 func TestWaylandMissingTitleIsUnavailable(t *testing.T) {
 	store := openTestStore(t)
-	c := NewCollector(store, &Filter{}, fixedProbe{report: PlatformReport{
+	c, err := NewCollector(store, &Filter{}, fixedProbe{report: PlatformReport{
 		Session: "wayland",
 		Wayland: SourceStatus{Kind: SourceWindowTitle, Available: false, Reason: "compositor does not expose window titles"},
 		X11:     SourceStatus{Kind: SourceWindowTitle, Available: false, Reason: "session is wayland"},
 	}}, time.Hour)
-	report, err := c.Wizard(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := c.Wizard(context.Background(), "user-1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if report.Wayland.Available || report.Wayland.Reason == "" {
 		t.Fatalf("wayland title looked available: %+v", report.Wayland)
 	}
-	if report.OwnFocus.Available != true {
-		t.Fatal("own focus should stay available")
+	if report.OwnFocus.Available != true || report.OwnFocus.Authorized {
+		t.Fatalf("own focus = %+v", report.OwnFocus)
 	}
 }
 
-func TestOldGenerationCannotSealIntoANewBatch(t *testing.T) {
+func TestDifferentSourcesDoNotShareAGenerationInOneBatch(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
-	old := eventAt("old", now, now.Add(time.Hour))
-	old.GrantGeneration = 1
-	if _, err := store.InsertEvent(ctx, old); err != nil {
+	own := eventAt("own", now, now.Add(time.Hour))
+	own.Source = string(SourceOwnFocus)
+	own.GrantGeneration = 1
+	title := eventAt("title", now.Add(time.Second), now.Add(time.Hour))
+	title.Source = string(SourceWindowTitle)
+	title.GrantGeneration = 1
+	if _, err := store.InsertEvent(ctx, own); err != nil {
 		t.Fatal(err)
 	}
-	next := eventAt("new", now.Add(time.Second), now.Add(time.Hour))
-	next.GrantGeneration = 2
-	if _, err := store.InsertEvent(ctx, next); err != nil {
+	if _, err := store.InsertEvent(ctx, title); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Seal(ctx, "user-1", 2, now); err == nil {
-		t.Fatal("mixed grant generations sealed one batch")
+		t.Fatal("different sources sealed one batch")
 	}
 }

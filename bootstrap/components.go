@@ -16,6 +16,7 @@ import (
 	"github.com/yurika0211/luckyagent-runtime/logger"
 	"github.com/yurika0211/luckyagent-runtime/mcpclient"
 	"github.com/yurika0211/luckyagent-runtime/proactive"
+	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
 	"github.com/yurika0211/luckyagent-runtime/sandbox"
 	"github.com/yurika0211/luckyagent-runtime/session"
 	"github.com/yurika0211/luckyagent-runtime/tool"
@@ -30,27 +31,29 @@ import (
 // Components contains prepared application resources. It has no dependency on
 // an Agent implementation. Open creates resources; Start activates services.
 type Components struct {
-	Config           *config.Manager
-	Soul             SoulRuntime
-	Provider         ProviderRuntime
-	RAG              RagRuntime
-	Support          SupportRuntime
-	Memory           memory.Runtime
-	Sessions         *session.Manager
-	Sandbox          *sandbox.Manager
-	ProactiveStore   *proactive.Store
-	ProactiveRuntime *proactive.RuntimeService
-	Tasks            taskstore.Store
-	MCP              *mcpclient.Manager
-	Gateway          *gateway.GatewayManager
-	CollabRegistry   *collab.Registry
-	CollabManager    *collab.DelegateManager
-	CronStore        *cron.Store
-	CronResults      *cron.ResultStore
-	startOnce        sync.Once
-	closeOnce        sync.Once
-	closeError       error
-	closed           atomic.Bool
+	Config            *config.Manager
+	Soul              SoulRuntime
+	Provider          ProviderRuntime
+	RAG               RagRuntime
+	Support           SupportRuntime
+	Memory            memory.Runtime
+	Sessions          *session.Manager
+	Sandbox           *sandbox.Manager
+	ProactiveStore    *proactive.Store
+	ProactiveRuntime  *proactive.RuntimeService
+	BehaviorStore     *behavior.Store
+	BehaviorCollector *behavior.Collector
+	Tasks             taskstore.Store
+	MCP               *mcpclient.Manager
+	Gateway           *gateway.GatewayManager
+	CollabRegistry    *collab.Registry
+	CollabManager     *collab.DelegateManager
+	CronStore         *cron.Store
+	CronResults       *cron.ResultStore
+	startOnce         sync.Once
+	closeOnce         sync.Once
+	closeError        error
+	closed            atomic.Bool
 }
 
 // Open prepares the default LuckyAgent components without starting MCP,
@@ -94,6 +97,9 @@ func Open(cfg *config.Manager, injected *memory.Runtime) (_ *Components, err err
 		return nil, err
 	}
 	r.ProactiveRuntime = InitProactiveRuntimeService(cfg.HomeDir(), c.Proactive, r.ProactiveStore)
+	if r.BehaviorStore, r.BehaviorCollector, err = StartBehaviorPipeline(cfg.HomeDir(), c.Proactive); err != nil {
+		return nil, err
+	}
 	if r.Tasks, err = taskstore.NewFileStore(filepath.Join(cfg.HomeDir(), "tasks")); err != nil {
 		return nil, fmt.Errorf("init task store: %w", err)
 	}
@@ -305,6 +311,9 @@ func (r *Components) Close() error {
 		}
 		if r.ProactiveStore != nil {
 			keep(r.ProactiveStore.Close())
+		}
+		if r.BehaviorStore != nil {
+			keep(r.BehaviorStore.Close())
 		}
 		if r.Support.ComputerMgr != nil {
 			keep(r.Support.ComputerMgr.Close())

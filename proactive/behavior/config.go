@@ -1,6 +1,7 @@
 package behavior
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -55,4 +56,43 @@ func (s Settings) Validate() error {
 // are present. Callers use it to skip the control loop.
 func (s Settings) LoopRuns() bool {
 	return s.Enabled && s.Validate() == nil
+}
+
+// SettingsFromJSON decodes a behavior object. Absent fields stay nil. A
+// present zero or negative value stays set so Validate can name it.
+func SettingsFromJSON(raw []byte) (Settings, error) {
+	var wire struct {
+		Enabled                  bool   `json:"enabled"`
+		BatchSize                *int   `json:"batch_size"`
+		EventTTL                 *int64 `json:"event_ttl_seconds"`
+		IntentValid              *int64 `json:"intent_valid_seconds"`
+		TaskValidity             *int64 `json:"task_validity_seconds"`
+		DailyTokenLimit          *int   `json:"daily_token_limit"`
+		BackgroundMaxConcurrency *int   `json:"background_max_concurrency"`
+	}
+	if len(raw) == 0 {
+		return Settings{}, nil
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return Settings{}, err
+	}
+	settings := Settings{
+		Enabled:                  wire.Enabled,
+		BatchSize:                wire.BatchSize,
+		DailyTokenLimit:          wire.DailyTokenLimit,
+		BackgroundMaxConcurrency: wire.BackgroundMaxConcurrency,
+	}
+	if wire.EventTTL != nil {
+		ttl := time.Duration(*wire.EventTTL) * time.Second
+		settings.EventTTL = &ttl
+	}
+	if wire.IntentValid != nil {
+		valid := time.Duration(*wire.IntentValid) * time.Second
+		settings.IntentValid = &valid
+	}
+	if wire.TaskValidity != nil {
+		task := time.Duration(*wire.TaskValidity) * time.Second
+		settings.TaskValidity = &task
+	}
+	return settings, nil
 }

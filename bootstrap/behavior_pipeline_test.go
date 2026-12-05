@@ -1,0 +1,96 @@
+package bootstrap
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yurika0211/luckyagent-runtime/config"
+	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
+)
+
+func TestBehaviorPipelineRejectsMissingFields(t *testing.T) {
+	home := t.TempDir()
+	writeBehaviorConfig(t, home, `{"behavior":{"enabled":true,"batch_size":4}}`)
+	_, _, err := StartBehaviorPipeline(home, config.ProactiveConfig{})
+	if err == nil || !strings.Contains(err.Error(), "event_ttl") {
+		t.Fatalf("missing field error = %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(home, "runtime", "behavior.db")); !os.IsNotExist(statErr) {
+		t.Fatal("incomplete settings created behavior.db")
+	}
+}
+
+func TestBehaviorPipelineRejectsBothControllers(t *testing.T) {
+	home := t.TempDir()
+	writeBehaviorConfig(t, home, completeBehaviorJSON())
+	_, _, err := StartBehaviorPipeline(home, config.ProactiveConfig{Enabled: true})
+	if err == nil || !strings.Contains(err.Error(), "both enabled") {
+		t.Fatalf("mutual exclusion error = %v", err)
+	}
+}
+
+func TestDisabledBehaviorLeavesOnlyTheLegacyController(t *testing.T) {
+	home := t.TempDir()
+	writeBehaviorConfig(t, home, `{"proactive":{"enabled":true}}`)
+	store, collector, err := StartBehaviorPipeline(home, config.ProactiveConfig{Enabled: true})
+	if err != nil || store != nil || collector != nil {
+		t.Fatalf("disabled behavior started: store=%v collector=%v err=%v", store, collector, err)
+	}
+}
+
+func TestEnabledBehaviorRecordsThroughTheStartupCollector(t *testing.T) {
+	home := t.TempDir()
+	writeBehaviorConfig(t, home, completeBehaviorJSON())
+	store, collector, err := StartBehaviorPipeline(home, config.ProactiveConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if _, err := os.Stat(filepath.Join(home, "runtime", "proactive_state.db")); err == nil {
+		t.Fatal("behavior startup created the estimator database")
+	}
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+	if _, err := collector.Authorize(ctx, "user-1", behavior.SourceOwnFocus, now); err != nil {
+		t.Fatal(err)
+	}
+	inserted, err := collector.Record(ctx, behavior.Observation{
+		EventID: "boot", Source: behavior.SourceOwnFocus, AppID: "lucky-agent",
+		ScopeID: "user-1", Summary: "window focused", ObservedAt: now,
+	}, now)
+	if err != nil || !inserted {
+		t.Fatalf("startup collector record: inserted=%v err=%v", inserted, err)
+	}
+	sensitive, err := collector.Record(ctx, behavior.Observation{
+		EventID: "vault", Source: behavior.SourceOwnFocus, AppID: "KeePassXC",
+		ScopeID: "user-1", Summary: "editing", ObservedAt: now,
+	}, now)
+	if err != nil || sensitive {
+		t.Fatalf("startup filter skipped sensitive app: inserted=%v err=%v", sensitive, err)
+	}
+}
+
+func writeBehaviorConfig(t *testing.T, home, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func completeBehaviorJSON() string {
+	return `{
+		"behavior": {
+			"enabled": true,
+			"batch_size": 4,
+			"event_ttl_seconds": 3600,
+			"intent_valid_seconds": 3600,
+			"task_validity_seconds": 86400,
+			"daily_token_limit": 1000,
+			"background_max_concurrency": 1
+		}
+	}`
+}

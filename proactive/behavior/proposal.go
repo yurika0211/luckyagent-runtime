@@ -1,8 +1,11 @@
 package behavior
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"strings"
 	"unicode"
 )
@@ -22,28 +25,20 @@ type ResearchProposal struct {
 	MergeIntoExisting bool
 }
 
-// Opportunity reads one intent. Unknown, or an intent with no concrete
-// question and no acceptance criteria, produces no proposal. A fingerprint
-// that already has an open proposal records merge evidence and does not
-// create a second proposal. Similarity is not an input: project, goal, and
-// question are compared only after normalization.
-func (s *Store) Opportunity(scopeID string, seq uint64, intent Intent, openFingerprints map[string]bool) (ResearchProposal, bool) {
+// Opportunity reads one intent and persists the proposal. Unknown, or an
+// intent with no concrete question and no acceptance criteria, produces no
+// row. A fingerprint that already has an open row records merge evidence and
+// does not insert a second proposal. The open set is the table, not a map the
+// caller can forget to pass.
+func (s *Store) Opportunity(ctx context.Context, scopeID string, seq uint64, intent Intent) (ResearchProposal, bool, error) {
+	if s == nil || s.db == nil {
+		return ResearchProposal{}, false, errors.New("behavior: store is required")
+	}
 	if intent.Unknown || strings.TrimSpace(intent.Question) == "" || len(intent.Acceptance()) == 0 {
-		return ResearchProposal{}, false
+		return ResearchProposal{}, false, nil
 	}
 	fingerprint := Fingerprint(intent.Project, intent.Goal, intent.Question)
-	if openFingerprints[fingerprint] {
-		return ResearchProposal{
-			Fingerprint:       fingerprint,
-			Project:           normalizeText(intent.Project),
-			Goal:              normalizeText(intent.Goal),
-			Question:          normalizeText(intent.Question),
-			Evidence:          append([]string(nil), intent.Evidence...),
-			SnapshotSeq:       seq,
-			MergeIntoExisting: true,
-		}, true
-	}
-	return ResearchProposal{
+	proposal := ResearchProposal{
 		ProposalID:     fingerprint + ":" + itoa(seq),
 		Fingerprint:    fingerprint,
 		Project:        normalizeText(intent.Project),
@@ -53,7 +48,29 @@ func (s *Store) Opportunity(scopeID string, seq uint64, intent Intent, openFinge
 		Acceptance:     intent.Acceptance(),
 		Evidence:       append([]string(nil), intent.Evidence...),
 		SnapshotSeq:    seq,
-	}, true
+	}
+	body, err := json.Marshal(proposal)
+	if err != nil {
+		return ResearchProposal{}, false, err
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO behavior_proposals (scope_id, fingerprint, proposal_id, snapshot_seq, body, open)
+		VALUES (?, ?, ?, ?, ?, 1)
+		ON CONFLICT(scope_id, fingerprint) DO NOTHING`,
+		scopeID, fingerprint, proposal.ProposalID, seq, string(body))
+	if err != nil {
+		return ResearchProposal{}, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return ResearchProposal{}, false, err
+	}
+	if n == 1 {
+		return proposal, true, nil
+	}
+	proposal.ProposalID = ""
+	proposal.MergeIntoExisting = true
+	return proposal, true, nil
 }
 
 // Fingerprint is the normalized project, goal, and question. Two intents with

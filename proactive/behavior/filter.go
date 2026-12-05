@@ -2,8 +2,10 @@ package behavior
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // DropReason explains why an event never reached the table. A drop does not
@@ -27,6 +29,7 @@ type FilterStats struct {
 // Filter is the program check in front of InsertEvent. A hit drops the whole
 // event. It does not store a truncated summary.
 type Filter struct {
+	mu             sync.Mutex
 	SensitiveApps  map[string]bool
 	AllowedSources map[string]bool
 	stats          FilterStats
@@ -38,9 +41,12 @@ var sensitiveText = regexp.MustCompile(`(?i)(api[_-]?key|secret|password|passwd|
 // drop reason when it may not.
 func (f *Filter) Accept(event BehaviorEvent) (bool, DropReason) {
 	if f == nil {
-		return true, ""
+		return false, DropUnauthorized
 	}
-	if f.SensitiveApps[strings.ToLower(strings.TrimSpace(event.Source))] {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	app := strings.ToLower(strings.TrimSpace(event.AppID))
+	if app != "" && f.SensitiveApps[app] {
 		f.stats.DroppedSensitiveApp++
 		return false, DropSensitiveApp
 	}
@@ -60,12 +66,17 @@ func (f *Filter) Stats() FilterStats {
 	if f == nil {
 		return FilterStats{}
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.stats
 }
 
-// InsertFiltered writes the event only when Accept allows it. A drop returns
-// inserted=false and does not touch the table.
+// InsertFiltered writes the event only when Accept allows it. A nil filter
+// is an error: production callers cannot skip the check.
 func (s *Store) InsertFiltered(ctx context.Context, filter *Filter, event BehaviorEvent) (bool, DropReason, error) {
+	if filter == nil {
+		return false, "", fmt.Errorf("behavior: filter is required")
+	}
 	if ok, reason := filter.Accept(event); !ok {
 		return false, reason, nil
 	}

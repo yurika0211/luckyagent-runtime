@@ -3,11 +3,19 @@ package behavior
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 )
+
+const intentBodyVersion = 1
+
+type intentBody struct {
+	Version int      `json:"v"`
+	Intents []Intent `json:"intents"`
+}
 
 // Intent is one structured reading of a batch. An observation is not a fact:
 // Fact is empty unless the model result explicitly separates one, and this
@@ -63,11 +71,14 @@ func (e ErrGrantRevoked) Error() string {
 
 // Grant is the caller's current authorization for one scope. UploadEnabled is
 // independent of collection. Budget is checked again before a retry of a call
-// whose result was unknown.
+// whose result was unknown. Current is read again after the model returns.
+// The stored grant row is the source of truth when Current is nil.
 type Grant struct {
 	Generation    uint64
 	UploadEnabled bool
 	BudgetAllow   func(scopeID string, seq uint64) error
+	Current       func(scopeID string) (generation uint64, upload bool, err error)
+	Now           func() time.Time
 }
 
 // Publish asks the model about one sealed batch and CAS-publishes the result.
@@ -90,10 +101,14 @@ func (s *Store) Publish(ctx context.Context, grant Grant, model Model, batch Beh
 		return false, nil
 	}
 	batch = current
-	if batch.GrantGeneration != grant.Generation {
-		return false, ErrGrantRevoked{Batch: batch.GrantGeneration, Current: grant.Generation}
+	before, err := s.authorizationNow(ctx, grant, batch.ScopeID)
+	if err != nil {
+		return false, err
 	}
-	if !grant.UploadEnabled {
+	if batch.GrantGeneration != before.generation {
+		return false, ErrGrantRevoked{Batch: batch.GrantGeneration, Current: before.generation}
+	}
+	if !before.upload || !grant.UploadEnabled {
 		return false, ErrUploadDisabled{}
 	}
 	if grant.BudgetAllow != nil {
@@ -101,32 +116,90 @@ func (s *Store) Publish(ctx context.Context, grant Grant, model Model, batch Beh
 			return false, err
 		}
 	}
-	if err := s.markProcessing(ctx, batch.BatchID); err != nil {
+	claimed, err := s.claimProcessing(ctx, batch.BatchID)
+	if err != nil || !claimed {
 		return false, err
 	}
 	result, err := model.Recognize(ctx, batch)
 	if err != nil {
 		return false, err
 	}
+	after, err := s.authorizationNow(ctx, grant, batch.ScopeID)
+	if err != nil {
+		return false, err
+	}
+	release := func() {
+		_, _ = s.db.ExecContext(ctx, `
+			UPDATE behavior_batches SET state = ? WHERE batch_id = ? AND state = ?`,
+			BatchSealed, batch.BatchID, BatchProcessing)
+	}
+	if after.generation != batch.GrantGeneration || !after.upload {
+		release()
+		if after.generation != batch.GrantGeneration {
+			return false, ErrGrantRevoked{Batch: batch.GrantGeneration, Current: after.generation}
+		}
+		return false, ErrUploadDisabled{}
+	}
 	result.Seq = batch.Seq
 	result.SourceBatchID = batch.BatchID
 	result.ScopeID = batch.ScopeID
-	result.GrantGeneration = grant.Generation
+	result.GrantGeneration = after.generation
 	if strings.TrimSpace(result.SnapshotID) == "" {
+		release()
 		return false, fmt.Errorf("behavior: snapshot_id is required")
 	}
-	if !result.ValidUntil.After(now) {
+	if !result.ValidUntil.After(after.now) {
+		release()
 		return false, fmt.Errorf("behavior: snapshot is already expired")
 	}
-	return s.casPublish(ctx, result)
+	published, err = s.casPublish(ctx, result)
+	if err != nil {
+		release()
+	}
+	return published, err
 }
 
-func (s *Store) markProcessing(ctx context.Context, batchID string) error {
-	_, err := s.db.ExecContext(ctx, `
+type authNow struct {
+	generation uint64
+	upload     bool
+	now        time.Time
+}
+
+func (s *Store) authorizationNow(ctx context.Context, grant Grant, scopeID string) (authNow, error) {
+	now := time.Now().UTC()
+	if grant.Now != nil {
+		now = grant.Now().UTC()
+	}
+	if grant.Current != nil {
+		generation, upload, err := grant.Current(scopeID)
+		if err != nil {
+			return authNow{}, err
+		}
+		return authNow{generation: generation, upload: upload, now: now}, nil
+	}
+	generation, authorized, err := s.GrantGeneration(ctx, scopeID, "")
+	if err != nil {
+		return authNow{}, err
+	}
+	if !authorized {
+		return authNow{generation: generation, upload: false, now: now}, nil
+	}
+	return authNow{generation: generation, upload: grant.UploadEnabled, now: now}, nil
+}
+
+// claimProcessing moves sealed → processing for one batch. A batch that is
+// already processing or decided is not claimed again, so two callers cannot
+// both send it to the model.
+func (s *Store) claimProcessing(ctx context.Context, batchID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
 		UPDATE behavior_batches SET state = ?
-		WHERE batch_id = ? AND state IN (?, ?)`,
-		BatchProcessing, batchID, BatchSealed, BatchProcessing)
-	return err
+		WHERE batch_id = ? AND state = ?`,
+		BatchProcessing, batchID, BatchSealed)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 func (s *Store) casPublish(ctx context.Context, snap IntentSnapshot) (bool, error) {
@@ -155,13 +228,14 @@ func (s *Store) casPublish(ctx context.Context, snap IntentSnapshot) (bool, erro
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO intent_snapshot_head (scope_id, seq, snapshot_id)
-		VALUES (?, ?, ?)
+		INSERT INTO intent_snapshot_head (scope_id, seq, snapshot_id, valid_until)
+		VALUES (?, ?, ?, ?)
 		ON CONFLICT(scope_id) DO UPDATE SET
 			seq = excluded.seq,
-			snapshot_id = excluded.snapshot_id
+			snapshot_id = excluded.snapshot_id,
+			valid_until = excluded.valid_until
 		WHERE excluded.seq > intent_snapshot_head.seq`,
-		snap.ScopeID, snap.Seq, snap.SnapshotID); err != nil {
+		snap.ScopeID, snap.Seq, snap.SnapshotID, utc(snap.ValidUntil)); err != nil {
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -180,87 +254,76 @@ func insertSnapshot(ctx context.Context, tx *sql.Tx, snap IntentSnapshot, curren
 	if current {
 		flag = 1
 	}
-	_, err := tx.ExecContext(ctx, `
+	body, err := encodeIntents(snap.Intents)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO intent_snapshots (
 			snapshot_id, seq, source_batch_id, scope_id, body, observed_until,
 			valid_until, authorization_scope, grant_generation, current
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(snapshot_id) DO NOTHING`,
-		snap.SnapshotID, snap.Seq, snap.SourceBatchID, snap.ScopeID, encodeIntents(snap.Intents),
+		snap.SnapshotID, snap.Seq, snap.SourceBatchID, snap.ScopeID, body,
 		utc(snap.ObservedUntil), utc(snap.ValidUntil), snap.AuthorizationScope, snap.GrantGeneration, flag)
 	return err
 }
 
-// LatestSnapshot is the published pointer for the scope. An expired pointer
-// reports ok=false so the caller treats the intent as unknown.
+// LatestSnapshot reads the single head pointer. An expired head is unknown.
+// It does not fall back to an older snapshot that is still inside its own
+// validity window.
 func (s *Store) LatestSnapshot(ctx context.Context, scopeID string, now time.Time) (IntentSnapshot, bool, error) {
-	var snap IntentSnapshot
-	var body string
+	var snapshotID string
+	var validUntil time.Time
 	err := s.db.QueryRowContext(ctx, `
-		SELECT snapshot_id, seq, source_batch_id, scope_id, body, observed_until,
-			valid_until, authorization_scope, grant_generation
-		FROM intent_snapshots
-		WHERE scope_id = ? AND current = 1 AND valid_until > ?
-		ORDER BY seq DESC LIMIT 1`, scopeID, utc(now)).Scan(
-		&snap.SnapshotID, &snap.Seq, &snap.SourceBatchID, &snap.ScopeID, &body,
-		scanTime(&snap.ObservedUntil), scanTime(&snap.ValidUntil),
-		&snap.AuthorizationScope, &snap.GrantGeneration)
+		SELECT snapshot_id, valid_until FROM intent_snapshot_head WHERE scope_id = ?`, scopeID).Scan(
+		&snapshotID, scanTime(&validUntil))
 	if errors.Is(err, sql.ErrNoRows) {
 		return IntentSnapshot{}, false, nil
 	}
 	if err != nil {
 		return IntentSnapshot{}, false, err
 	}
-	snap.Intents = decodeIntents(body)
+	if !validUntil.After(now) {
+		return IntentSnapshot{}, false, nil
+	}
+	var snap IntentSnapshot
+	var body string
+	err = s.db.QueryRowContext(ctx, `
+		SELECT snapshot_id, seq, source_batch_id, scope_id, body, observed_until,
+			valid_until, authorization_scope, grant_generation
+		FROM intent_snapshots WHERE snapshot_id = ?`, snapshotID).Scan(
+		&snap.SnapshotID, &snap.Seq, &snap.SourceBatchID, &snap.ScopeID, &body,
+		scanTime(&snap.ObservedUntil), scanTime(&snap.ValidUntil),
+		&snap.AuthorizationScope, &snap.GrantGeneration)
+	if errors.Is(err, sql.ErrNoRows) {
+		return IntentSnapshot{}, false, fmt.Errorf("behavior: head %s has no snapshot row", snapshotID)
+	}
+	if err != nil {
+		return IntentSnapshot{}, false, err
+	}
+	snap.Intents, err = decodeIntents(body)
+	if err != nil {
+		return IntentSnapshot{}, false, err
+	}
 	return snap, true, nil
 }
 
-func encodeIntents(intents []Intent) string {
-	var b strings.Builder
-	for _, intent := range intents {
-		fmt.Fprintf(&b, "%s\t%s\t%s\t%g\t%t\t%s\n",
-			escape(intent.Project), escape(intent.Goal), escape(intent.Question),
-			intent.Confidence, intent.Unknown, escape(strings.Join(intent.Evidence, ",")))
+func encodeIntents(intents []Intent) (string, error) {
+	raw, err := json.Marshal(intentBody{Version: intentBodyVersion, Intents: intents})
+	if err != nil {
+		return "", fmt.Errorf("behavior: encode intents: %w", err)
 	}
-	return b.String()
+	return string(raw), nil
 }
 
-func decodeIntents(body string) []Intent {
-	var out []Intent
-	for _, line := range strings.Split(body, "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		parts := strings.Split(line, "\t")
-		if len(parts) < 6 {
-			continue
-		}
-		var confidence float64
-		_, _ = fmt.Sscan(parts[3], &confidence)
-		out = append(out, Intent{
-			Project: unescape(parts[0]), Goal: unescape(parts[1]), Question: unescape(parts[2]),
-			Confidence: confidence, Unknown: parts[4] == "true",
-			Evidence: splitEvidence(unescape(parts[5])),
-		})
+func decodeIntents(body string) ([]Intent, error) {
+	var decoded intentBody
+	if err := json.Unmarshal([]byte(body), &decoded); err != nil {
+		return nil, fmt.Errorf("behavior: intent body: %w", err)
 	}
-	return out
-}
-
-func splitEvidence(text string) []string {
-	if text == "" {
-		return nil
+	if decoded.Version != intentBodyVersion {
+		return nil, fmt.Errorf("behavior: intent body version %d", decoded.Version)
 	}
-	return strings.Split(text, ",")
-}
-
-func escape(text string) string {
-	text = strings.ReplaceAll(text, `\`, `\\`)
-	text = strings.ReplaceAll(text, "\t", `\t`)
-	return strings.ReplaceAll(text, "\n", `\n`)
-}
-
-func unescape(text string) string {
-	text = strings.ReplaceAll(text, `\n`, "\n")
-	text = strings.ReplaceAll(text, `\t`, "\t")
-	return strings.ReplaceAll(text, `\\`, `\`)
+	return decoded.Intents, nil
 }

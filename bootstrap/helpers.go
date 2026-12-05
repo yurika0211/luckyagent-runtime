@@ -2,7 +2,14 @@ package bootstrap
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
 	"github.com/yurika0211/luckyagent-runtime/config"
 	"github.com/yurika0211/luckyagent-runtime/contextx"
 	"github.com/yurika0211/luckyagent-runtime/credentials"
@@ -14,6 +21,7 @@ import (
 	"github.com/yurika0211/luckyagent-runtime/metrics"
 	"github.com/yurika0211/luckyagent-runtime/middleware"
 	"github.com/yurika0211/luckyagent-runtime/proactive"
+	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 	"github.com/yurika0211/luckyagent-runtime/rag"
 	"github.com/yurika0211/luckyagent-runtime/resilience"
@@ -24,11 +32,6 @@ import (
 	"github.com/yurika0211/luckyagent-tools/cron"
 	"github.com/yurika0211/luckyagent-tools/memory"
 	"github.com/yurika0211/luckyagent-tools/multimodal"
-	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
-	"time"
 )
 
 /*
@@ -416,6 +419,63 @@ func ProactiveStorePath(homeDir, configured string) string {
 		return configured
 	}
 	return filepath.Join(homeDir, configured)
+}
+
+// StartBehaviorPipeline opens the behavior database when behavior settings
+// are enabled and complete. It refuses to start when the legacy estimator
+// controller is also enabled. The two stores stay separate files: a behavior
+// transaction and an estimator transaction have no shared commit, and merging
+// the files would not create one.
+func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig) (*behavior.Store, *behavior.Collector, error) {
+	raw, err := behaviorSettingsRaw(homeDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	settings, err := behavior.SettingsFromJSON(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("behavior settings: %w", err)
+	}
+	if !settings.Enabled {
+		return nil, nil, nil
+	}
+	if err := settings.Validate(); err != nil {
+		return nil, nil, err
+	}
+	if legacy.Enabled {
+		return nil, nil, fmt.Errorf("behavior: legacy proactive controller and behavior pipeline are both enabled")
+	}
+	store, err := behavior.Open(filepath.Join(homeDir, "runtime", "behavior.db"))
+	if err != nil {
+		return nil, nil, err
+	}
+	collector, err := behavior.NewCollector(store, &behavior.Filter{
+		SensitiveApps: map[string]bool{
+			"keepassxc": true, "org.keepassxc.keepassxc": true,
+			"gnome-keyring": true, "1password": true, "bitwarden": true,
+		},
+	}, nil, *settings.EventTTL)
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, err
+	}
+	return store, collector, nil
+}
+
+func behaviorSettingsRaw(homeDir string) (json.RawMessage, error) {
+	data, err := os.ReadFile(filepath.Join(homeDir, "config.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var doc struct {
+		Behavior json.RawMessage `json:"behavior"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, err
+	}
+	return doc.Behavior, nil
 }
 
 func InitProactiveRuntimeService(homeDir string, cfg config.ProactiveConfig, store *proactive.Store) *proactive.RuntimeService {

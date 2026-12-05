@@ -61,6 +61,53 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	var appID int
+	if err := s.db.QueryRow(`
+		SELECT COUNT(*) FROM pragma_table_info('behavior_events') WHERE name = 'app_id'`).Scan(&appID); err != nil {
+		return err
+	}
+	if appID == 0 {
+		if _, err := s.db.Exec(`ALTER TABLE behavior_events ADD COLUMN app_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	var validUntil int
+	if err := s.db.QueryRow(`
+		SELECT COUNT(*) FROM pragma_table_info('intent_snapshot_head') WHERE name = 'valid_until'`).Scan(&validUntil); err != nil {
+		return err
+	}
+	if validUntil == 0 {
+		if _, err := s.db.Exec(`ALTER TABLE intent_snapshot_head ADD COLUMN valid_until TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	var deviceCol int
+	if err := s.db.QueryRow(`
+		SELECT COUNT(*) FROM pragma_table_info('behavior_grants') WHERE name = 'device_id'`).Scan(&deviceCol); err != nil {
+		return err
+	}
+	if deviceCol == 0 {
+		// SQLite cannot add a column into a composite primary key. Rebuild the
+		// grant table so each device has its own generation.
+		if _, err := s.db.Exec(`
+			CREATE TABLE behavior_grants_v2 (
+				scope_id TEXT NOT NULL,
+				source TEXT NOT NULL,
+				device_id TEXT NOT NULL DEFAULT '',
+				generation INTEGER NOT NULL,
+				authorized INTEGER NOT NULL,
+				paused INTEGER NOT NULL,
+				updated_at TEXT NOT NULL,
+				PRIMARY KEY (scope_id, source, device_id)
+			);
+			INSERT INTO behavior_grants_v2 (scope_id, source, device_id, generation, authorized, paused, updated_at)
+			SELECT scope_id, source, '', generation, authorized, paused, updated_at FROM behavior_grants;
+			DROP TABLE behavior_grants;
+			ALTER TABLE behavior_grants_v2 RENAME TO behavior_grants;
+		`); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -77,6 +124,7 @@ func (s *Store) init() error {
 			event_id TEXT PRIMARY KEY,
 			device_id TEXT NOT NULL,
 			source TEXT NOT NULL,
+			app_id TEXT NOT NULL DEFAULT '',
 			grant_generation INTEGER NOT NULL,
 			scope_id TEXT NOT NULL,
 			summary TEXT NOT NULL,
@@ -109,7 +157,27 @@ func (s *Store) init() error {
 		CREATE TABLE IF NOT EXISTS intent_snapshot_head (
 			scope_id TEXT PRIMARY KEY,
 			seq INTEGER NOT NULL,
-			snapshot_id TEXT NOT NULL
+			snapshot_id TEXT NOT NULL,
+			valid_until TEXT NOT NULL DEFAULT ''
+		);
+		CREATE TABLE IF NOT EXISTS behavior_grants (
+			scope_id TEXT NOT NULL,
+			source TEXT NOT NULL,
+			device_id TEXT NOT NULL DEFAULT '',
+			generation INTEGER NOT NULL,
+			authorized INTEGER NOT NULL,
+			paused INTEGER NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (scope_id, source, device_id)
+		);
+		CREATE TABLE IF NOT EXISTS behavior_proposals (
+			scope_id TEXT NOT NULL,
+			fingerprint TEXT NOT NULL,
+			proposal_id TEXT NOT NULL,
+			snapshot_seq INTEGER NOT NULL,
+			body TEXT NOT NULL,
+			open INTEGER NOT NULL,
+			PRIMARY KEY (scope_id, fingerprint)
 		);
 		CREATE TABLE IF NOT EXISTS behavior_batch_events (
 			batch_id TEXT NOT NULL,
@@ -126,20 +194,29 @@ func (s *Store) init() error {
 }
 
 // InsertEvent writes one event. A repeated event_id is a no-op and reports
-// inserted=false. It does not create a second row.
+// inserted=false. It does not create a second row. The caller supplies the
+// generation; Collector.Record uses InsertAuthorized so the stored grant and
+// the row are written in one transaction.
 func (s *Store) InsertEvent(ctx context.Context, event BehaviorEvent) (bool, error) {
 	if err := validateEvent(event); err != nil {
 		return false, err
 	}
-	res, err := s.db.ExecContext(ctx, `
+	return insertEvent(ctx, s.db, event)
+}
+
+func insertEvent(ctx context.Context, exec interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, event BehaviorEvent) (bool, error) {
+	res, err := exec.ExecContext(ctx, `
 		INSERT INTO behavior_events (
-			event_id, device_id, source, grant_generation, scope_id, summary,
+			event_id, device_id, source, app_id, grant_generation, scope_id, summary,
 			observed_at, received_at, expires_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(event_id) DO NOTHING`,
 		event.EventID,
 		event.DeviceID,
 		event.Source,
+		event.AppID,
 		event.GrantGeneration,
 		event.ScopeID,
 		event.Summary,
@@ -152,6 +229,42 @@ func (s *Store) InsertEvent(ctx context.Context, event BehaviorEvent) (bool, err
 	}
 	n, err := res.RowsAffected()
 	return n == 1, err
+}
+
+// InsertAuthorized reads the device grant and inserts the event in one
+// immediate transaction. A concurrent revoke either commits first, so this
+// insert sees the new generation and writes nothing, or commits second and
+// deletes this still-unsealed row.
+func (s *Store) InsertAuthorized(ctx context.Context, event BehaviorEvent) (bool, error) {
+	if err := validateEvent(event); err != nil {
+		return false, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var generation uint64
+	var authorized, paused int
+	err = tx.QueryRowContext(ctx, `
+		SELECT generation, authorized, paused FROM behavior_grants
+		WHERE scope_id = ? AND source = ? AND device_id = ?`,
+		event.ScopeID, event.Source, strings.TrimSpace(event.DeviceID)).Scan(&generation, &authorized, &paused)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (authorized != 1 || paused != 0)) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	event.GrantGeneration = generation
+	inserted, err := insertEvent(ctx, tx, event)
+	if err != nil || !inserted {
+		return inserted, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Seal takes the oldest N unexpired, unsealed events in scope and writes one
@@ -167,21 +280,24 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 	if n <= 0 {
 		return BehaviorBatch{}, fmt.Errorf("behavior: batch size must be positive")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return BehaviorBatch{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.ExecContext(ctx, `
+	// Expired open rows are deleted in their own committed statement before
+	// the seal transaction starts. A seal that then fails for size or mixed
+	// generations must not put those rows back.
+	if _, err := s.db.ExecContext(ctx, `
 		DELETE FROM behavior_events
 		WHERE scope_id = ? AND batch_id IS NULL AND expires_at <= ?`,
 		scopeID, utc(now)); err != nil {
 		return BehaviorBatch{}, err
 	}
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return BehaviorBatch{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	rows, err := tx.QueryContext(ctx, `
-		SELECT event_id, grant_generation FROM behavior_events
+		SELECT event_id, source, grant_generation FROM behavior_events
 		WHERE scope_id = ? AND batch_id IS NULL AND expires_at > ?
 		ORDER BY received_at, event_id
 		LIMIT ?`, scopeID, utc(now), n)
@@ -189,18 +305,20 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 		return BehaviorBatch{}, err
 	}
 	var ids []string
+	type grantKey struct {
+		source     string
+		generation uint64
+	}
+	seen := map[grantKey]bool{}
 	var grant uint64
 	for rows.Next() {
-		var id string
+		var id, source string
 		var generation uint64
-		if err := rows.Scan(&id, &generation); err != nil {
+		if err := rows.Scan(&id, &source, &generation); err != nil {
 			_ = rows.Close()
 			return BehaviorBatch{}, err
 		}
-		if len(ids) > 0 && generation != grant {
-			_ = rows.Close()
-			return BehaviorBatch{}, fmt.Errorf("behavior: open events in %s mix grant generations", scopeID)
-		}
+		seen[grantKey{source, generation}] = true
 		grant = generation
 		ids = append(ids, id)
 	}
@@ -211,6 +329,9 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 	_ = rows.Close()
 	if len(ids) < n {
 		return BehaviorBatch{}, ErrNotEnoughEvents{Have: len(ids), Need: n}
+	}
+	if len(seen) != 1 {
+		return BehaviorBatch{}, fmt.Errorf("behavior: open events in %s mix source grant generations", scopeID)
 	}
 
 	var seq uint64
@@ -320,7 +441,9 @@ func validateEvent(event BehaviorEvent) error {
 }
 
 func utc(t time.Time) string {
-	return t.UTC().Format(time.RFC3339Nano)
+	// Fixed width keeps lexicographic order equal to time order. RFC3339Nano
+	// drops trailing zeros, so "9.5s" would sort after "9.50s".
+	return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
 }
 
 type timeScanner struct {
