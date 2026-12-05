@@ -528,8 +528,89 @@ func TestExpiredSnapshotCreatesNoProposal(t *testing.T) {
 	}
 	later := now.Add(2 * time.Minute)
 	proposal, ok, err := store.OpportunityAt(ctx, "user-1", batch.Seq, snap.Intents[0], later)
-	if err != nil || ok || proposal.ProposalID != "" {
+	if err != nil || ok || proposal.Outcome != OutcomeExpired {
 		t.Fatalf("expired snapshot created %+v ok=%v err=%v", proposal, ok, err)
+	}
+	if _, err := store.db.Exec(`UPDATE intent_snapshot_head SET valid_until = ?`, utc(later.Add(time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	size, tokens, conc := 1, 1000, 1
+	ttl, valid, task := time.Hour, time.Hour, time.Hour
+	settings := Settings{
+		Enabled: true, BatchSize: &size, EventTTL: &ttl, IntentValid: &valid,
+		TaskValidity: &task, DailyTokenLimit: &tokens, BackgroundMaxConcurrency: &conc,
+	}
+	controller, err := NewController(store, settings, model, nil, "user-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller.now = func() time.Time { return later }
+	if err := controller.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if controller.LastOutcome() != "skipped_expired" {
+		t.Fatalf("expired consume outcome = %s", controller.LastOutcome())
+	}
+	var reason string
+	var consumed int
+	if err := store.db.QueryRow(`SELECT consume_reason, consumed FROM intent_snapshots`).Scan(&reason, &consumed); err != nil {
+		t.Fatal(err)
+	}
+	if reason != "skipped_expired" || consumed != 0 {
+		t.Fatalf("expired consume result = %s consumed=%d", reason, consumed)
+	}
+}
+
+func TestMergeCrashLeavesTheProposalAndASecondPassDoesNotDuplicateEvidence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "behavior.db")
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headForProposal(t, store, "user-1", 1)
+	first, ok, err := store.OpportunityAt(ctx, "user-1", 1, Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the crate"}, Evidence: []string{"e1"},
+	}, now)
+	if err != nil || !ok || first.Outcome != OutcomeCreated {
+		t.Fatalf("first = %+v err=%v", first, err)
+	}
+	merged, ok, err := store.OpportunityAt(ctx, "user-1", 1, Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the crate"}, Evidence: []string{"e2"},
+	}, now)
+	if err != nil || !ok || merged.ProposalID != first.ProposalID || merged.Outcome != OutcomeMerged {
+		t.Fatalf("merge = %+v err=%v", merged, err)
+	}
+	// The merge committed. The process died before the snapshot was marked.
+	if _, err := store.db.Exec(`UPDATE intent_snapshots SET consumed = 0, consume_reason = ''`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	again, ok, err := reopened.OpportunityAt(ctx, "user-1", 1, Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the crate"}, Evidence: []string{"e2"},
+	}, now)
+	if err != nil || !ok || again.ProposalID != first.ProposalID {
+		t.Fatalf("restart merge = %+v err=%v", again, err)
+	}
+	var rows int
+	var body string
+	if err := reopened.db.QueryRow(`SELECT COUNT(*), body FROM behavior_proposals`).Scan(&rows, &body); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 || strings.Count(body, "\"e1\"") != 1 || strings.Count(body, "\"e2\"") != 1 {
+		t.Fatalf("restart duplicated the proposal or the evidence: rows=%d body=%s", rows, body)
 	}
 }
 

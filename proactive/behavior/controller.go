@@ -380,7 +380,9 @@ func (c *Controller) consumeDecided(ctx context.Context, now time.Time) error {
 	for _, snap := range snaps {
 		isHead := latestOK && latest.SnapshotID == snap.SnapshotID
 		if !snap.ValidUntil.After(now) {
-			if err := c.recordConsume(ctx, snap.SnapshotID, "skipped_expired", true, isHead); err != nil {
+			// Expired is a recorded refusal, not an applied proposal. consumed
+			// stays 0 so a restart can tell it from created or merged.
+			if err := c.recordConsume(ctx, snap.SnapshotID, "skipped_expired", false, isHead); err != nil {
 				return err
 			}
 			continue
