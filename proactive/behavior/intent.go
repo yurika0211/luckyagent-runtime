@@ -13,12 +13,13 @@ import (
 // Fact is empty unless the model result explicitly separates one, and this
 // package never copies Summary into Fact.
 type Intent struct {
-	Project    string
-	Goal       string
-	Question   string
-	Confidence float64
-	Evidence   []string
-	Unknown    bool
+	Project            string
+	Goal               string
+	Question           string
+	Confidence         float64
+	Evidence           []string
+	AcceptanceCriteria []string
+	Unknown            bool
 }
 
 // IntentSnapshot is immutable. Seq comes from the sealed batch, not from the
