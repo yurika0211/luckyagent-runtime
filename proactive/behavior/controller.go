@@ -49,6 +49,9 @@ type Controller struct {
 	ingress *Ingress
 	addr    string
 	listen  net.Listener
+	// reserveTokens is the pre-call reservation. Zero uses one token so an
+	// unconfigured controller still has a budget gate.
+	reserveTokens int
 }
 
 func (c *Controller) note(err error) {
@@ -86,6 +89,20 @@ func NewController(store *Store, settings Settings, model Model, source ContextS
 		store: store, settings: settings, model: model, context: source,
 		scopeID: scopeID, now: func() time.Time { return time.Now().UTC() },
 	}, nil
+}
+
+// SetReservation is the token count reserved before one model call. The
+// provider total replaces it after the call returns.
+func (c *Controller) SetReservation(tokens int) {
+	c.mu.Lock()
+	c.reserveTokens = tokens
+	c.mu.Unlock()
+}
+
+// TokenReporter is a model that can name the tokens its last call used.
+// reported is false when the provider returned no usage; the reservation stays.
+type TokenReporter interface {
+	LastTokenUsage() (tokens int, reported bool)
 }
 
 // SetIngress attaches the authenticated event entry. Start listens on addr.
@@ -217,7 +234,13 @@ func (c *Controller) RunOnce(ctx context.Context) error {
 			c.note(ErrUploadDisabled{})
 			return nil
 		}
-		allowed, err := c.store.TryConsumeBudget(ctx, c.scopeID, 1, limit, now)
+		c.mu.Lock()
+		reserve := c.reserveTokens
+		c.mu.Unlock()
+		if reserve <= 0 {
+			reserve = 1
+		}
+		allowed, err := c.store.TryConsumeBudget(ctx, c.scopeID, reserve, limit, now)
 		if err != nil {
 			return err
 		}
@@ -230,11 +253,21 @@ func (c *Controller) RunOnce(ctx context.Context) error {
 		}}
 		published, err := c.store.Publish(ctx, grant, c.model, batch, now)
 		if err != nil {
+			_ = c.store.ReleaseBudget(ctx, c.scopeID, reserve, limit, now)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			c.note(err)
 			continue
+		}
+		actual := reserve
+		if reporter, ok := c.model.(TokenReporter); ok {
+			if used, reported := reporter.LastTokenUsage(); reported {
+				actual = used
+			}
+		}
+		if err := c.store.SettleBudget(ctx, c.scopeID, reserve, actual, limit, now); err != nil {
+			return err
 		}
 		if published {
 			if err := c.consumeDecided(ctx, now); err != nil {
@@ -398,6 +431,8 @@ type ProviderModel struct {
 	// LastInput is the last prompt sent. Tests read it after Recognize.
 	LastInput string
 	LastRaw   string
+	LastUsage int
+	UsageSeen bool
 }
 
 func (m *ProviderModel) Recognize(ctx context.Context, batch BehaviorBatch) (IntentSnapshot, error) {
@@ -422,7 +457,58 @@ func (m *ProviderModel) Recognize(ctx context.Context, batch BehaviorBatch) (Int
 		return IntentSnapshot{}, err
 	}
 	m.LastRaw = resp.Content
-	return parseModelContent(resp.Content, m.IntentValid, m.ObservedUntil)
+	m.UsageSeen = false
+	m.LastUsage = 0
+	if resp != nil && resp.Usage != nil {
+		m.UsageSeen = true
+		m.LastUsage = resp.Usage.TotalTokens
+		if m.LastUsage == 0 {
+			m.LastUsage = resp.Usage.PromptTokens + resp.Usage.CompletionTokens
+		}
+	} else if resp != nil && resp.TokensUsed > 0 {
+		m.UsageSeen = true
+		m.LastUsage = resp.TokensUsed
+	}
+	snap, err := parseModelContent(resp.Content, m.IntentValid, m.ObservedUntil)
+	if err != nil {
+		return IntentSnapshot{}, err
+	}
+	if !evidenceQuotes(snap.Intents, summaries) {
+		return IntentSnapshot{}, fmt.Errorf("behavior: model evidence does not quote a summary")
+	}
+	return snap, nil
+}
+
+func (m *ProviderModel) LastTokenUsage() (int, bool) {
+	if m == nil {
+		return 0, false
+	}
+	return m.LastUsage, m.UsageSeen
+}
+
+func evidenceQuotes(intents []Intent, summaries []string) bool {
+	for _, intent := range intents {
+		if intent.Unknown {
+			continue
+		}
+		for _, item := range intent.Evidence {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				return false
+			}
+			quoted := false
+			for _, summary := range summaries {
+				if strings.Contains(summary, item) || strings.Contains(item, summary) {
+					quoted = true
+					break
+				}
+			}
+			if !quoted {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // BatchSummaries reads the stored sanitized summaries for one batch, in order.

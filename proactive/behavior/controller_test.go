@@ -28,6 +28,12 @@ func (p *recordingProvider) ChatStream(context.Context, []provider.Message) (<-c
 	return nil, nil
 }
 func (p *recordingProvider) Validate() error { return nil }
+func (p *recordingProvider) LastTokenUsage() (int, bool) {
+	if p.calls == 0 {
+		return 0, false
+	}
+	return 4, true
+}
 
 type fixedContext struct{ lines []ContextLine }
 
@@ -128,7 +134,7 @@ func TestUploadOffAndBudgetStopTheModel(t *testing.T) {
 	}
 	llm := &recordingProvider{content: `{"project":"p","goal":"g","question":"q","confidence":0.5,"evidence":["LuckyAgent window focused"],"acceptance_criteria":["x"]}`}
 	model := &ProviderModel{Provider: llm, Store: store, IntentValid: time.Hour, ObservedUntil: now}
-	size, tokens, conc := 1, 1, 1
+	size, tokens, conc := 1, 4, 1
 	ttl, valid, task := time.Hour, time.Hour, time.Hour
 	controller, err := NewController(store, Settings{
 		Enabled: true, BatchSize: &size, EventTTL: &ttl, IntentValid: &valid,
@@ -138,6 +144,7 @@ func TestUploadOffAndBudgetStopTheModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	controller.now = func() time.Time { return now }
+	controller.SetReservation(4)
 	if err := controller.RunOnce(ctx); err != nil {
 		t.Fatal(err)
 	}

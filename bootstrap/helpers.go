@@ -438,6 +438,9 @@ func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig, behavi
 	if legacy.Enabled {
 		return nil, nil, nil, fmt.Errorf("behavior: legacy proactive controller and behavior pipeline are both enabled")
 	}
+	if path := strings.TrimSpace(os.Getenv("LUCKYAGENT_BEHAVIOR_E2E_PROVIDER")); path != "" {
+		chat = &behavior.RecordingFileProvider{Path: path}
+	}
 	if chat == nil {
 		return nil, nil, nil, fmt.Errorf("behavior: provider is required when the pipeline is enabled")
 	}
@@ -461,7 +464,7 @@ func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig, behavi
 	}
 	model := &behavior.ProviderModel{
 		Provider: chat, Store: store, IntentValid: *settings.IntentValid,
-		Context: sessionContext{sessions: sessions},
+		Context: sessionContext{sessions: sessions, scopeID: scopeID},
 	}
 	controller, err := behavior.NewController(store, settings, model, model.Context, scopeID)
 	if err != nil {
@@ -488,8 +491,19 @@ func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig, behavi
 	if os.Getenv("LUCKYAGENT_BEHAVIOR_TEST") == "1" {
 		addr = "127.0.0.1:0"
 	}
-	controller.SetIngress(&behavior.Ingress{Collector: collector, Store: store, ScopeID: scopeID}, addr)
+	controller.SetIngress(&behavior.Ingress{
+		Collector: collector, Store: store, ScopeID: scopeID, Token: behaviorToken(),
+	}, addr)
 	return store, collector, controller, nil
+}
+
+func behaviorToken() string {
+	for _, key := range []string{"LUCKYAGENT_BEHAVIOR_TOKEN", "LUCKYAGENT_API_KEY"} {
+		if token := strings.TrimSpace(os.Getenv(key)); token != "" {
+			return token
+		}
+	}
+	return ""
 }
 
 func behaviorSettings(cfg config.BehaviorConfig) behavior.Settings {
@@ -512,21 +526,35 @@ func behaviorSettings(cfg config.BehaviorConfig) behavior.Settings {
 	return settings
 }
 
-type sessionContext struct{ sessions *session.Manager }
+type sessionContext struct {
+	sessions *session.Manager
+	scopeID  string
+}
 
-func (s sessionContext) Recent(_ context.Context, _ string, limit int) ([]behavior.ContextLine, error) {
+func (s sessionContext) Recent(_ context.Context, scopeID string, limit int) ([]behavior.ContextLine, error) {
 	if s.sessions == nil || limit <= 0 {
 		return nil, nil
 	}
-	infos := s.sessions.ListInfo()
-	if len(infos) == 0 {
+	scopeID = strings.TrimSpace(scopeID)
+	if scopeID == "" {
+		scopeID = s.scopeID
+	}
+	if scopeID == "" {
 		return nil, nil
 	}
-	latest := infos[0]
-	for _, info := range infos[1:] {
-		if info.UpdatedAt.After(latest.UpdatedAt) {
-			latest = info
+	var latest session.SessionInfo
+	var found bool
+	for _, info := range s.sessions.ListInfo() {
+		if strings.TrimSpace(info.Project) != scopeID {
+			continue
 		}
+		if !found || info.UpdatedAt.After(latest.UpdatedAt) {
+			latest = info
+			found = true
+		}
+	}
+	if !found {
+		return nil, nil
 	}
 	sess, ok := s.sessions.Get(latest.ID)
 	if !ok || sess == nil {
@@ -535,8 +563,8 @@ func (s sessionContext) Recent(_ context.Context, _ string, limit int) ([]behavi
 	messages := sess.GetMessages(limit)
 	var lines []behavior.ContextLine
 	for _, message := range messages {
-		text := strings.TrimSpace(message.Content)
-		if text == "" {
+		text, ok := behavior.RedactContext(message.Content)
+		if !ok || text == "" {
 			continue
 		}
 		lines = append(lines, behavior.ContextLine{Role: message.Role, Text: text})

@@ -91,6 +91,24 @@ func (s *Store) GrantGeneration(ctx context.Context, scopeID, source string) (ui
 	return max, any && ok, rows.Err()
 }
 
+// DeviceGrantState reads one device grant without changing it. authorized is
+// false when the row is missing, paused, or revoked.
+func (s *Store) DeviceGrantState(ctx context.Context, scopeID, source, deviceID string) (uint64, bool, bool, error) {
+	var generation uint64
+	var authorized, paused int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT generation, authorized, paused FROM behavior_grants
+		WHERE scope_id = ? AND source = ? AND device_id = ?`,
+		scopeID, source, deviceKey(deviceID)).Scan(&generation, &authorized, &paused)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, false, nil
+	}
+	if err != nil {
+		return 0, false, false, err
+	}
+	return generation, authorized == 1 && paused == 0, paused == 1, nil
+}
+
 func (s *Store) deviceGrant(ctx context.Context, scopeID, source, deviceID string) (uint64, bool, error) {
 	var generation uint64
 	var authorized, paused int
@@ -139,10 +157,14 @@ func (s *Store) UploadEnabled(ctx context.Context, scopeID string) (bool, error)
 	return enabled == 1, nil
 }
 
-// TryConsumeBudget adds tokens to the scope's current day when the sum stays
-// within limit. It returns false when the call would pass the limit, and it
-// does not record those tokens. The day key is UTC.
+// TryConsumeBudget reserves tokens for one model call. A later SettleBudget
+// replaces the reservation with the provider total, or releases it when the
+// call fails. tokens <= 0 reserves nothing. limit <= 0 refuses the call.
 func (s *Store) TryConsumeBudget(ctx context.Context, scopeID string, tokens, limit int, now time.Time) (bool, error) {
+	return s.reserveBudget(ctx, scopeID, tokens, limit, now)
+}
+
+func (s *Store) reserveBudget(ctx context.Context, scopeID string, tokens, limit int, now time.Time) (bool, error) {
 	if tokens <= 0 {
 		return true, nil
 	}
@@ -180,6 +202,58 @@ func (s *Store) TryConsumeBudget(ctx context.Context, scopeID string, tokens, li
 	}
 	committed = true
 	return true, nil
+}
+
+// SettleBudget replaces one reservation with the provider total. actual <= 0
+// releases the reservation. A provider that reports no usage keeps the
+// reservation. The stored day total never grows past limit.
+func (s *Store) SettleBudget(ctx context.Context, scopeID string, reserved, actual, limit int, now time.Time) error {
+	if reserved <= 0 {
+		return nil
+	}
+	if actual < 0 {
+		actual = 0
+	}
+	day := now.UTC().Format("2006-01-02")
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	var used int
+	err = tx.QueryRowContext(ctx, `
+		SELECT tokens FROM behavior_budget WHERE scope_id = ? AND day = ?`, scopeID, day).Scan(&used)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	next := used - reserved + actual
+	if next < 0 {
+		next = 0
+	}
+	if limit > 0 && next > limit {
+		next = limit
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO behavior_budget (scope_id, day, tokens) VALUES (?, ?, ?)
+		ON CONFLICT(scope_id, day) DO UPDATE SET tokens = excluded.tokens`,
+		scopeID, day, next); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// ReleaseBudget drops a reservation after a failed model call.
+func (s *Store) ReleaseBudget(ctx context.Context, scopeID string, reserved, limit int, now time.Time) error {
+	return s.SettleBudget(ctx, scopeID, reserved, 0, limit, now)
 }
 
 // BumpGrant raises the stored generation by one and applies authorized/paused

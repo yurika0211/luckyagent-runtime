@@ -32,13 +32,17 @@ func TestIngressFocusBecomesProposalWithoutManualSeal(t *testing.T) {
 	if err := store.SetUpload(ctx, "user-1", true, utc(time.Now().UTC())); err != nil {
 		t.Fatal(err)
 	}
-	controller.SetIngress(&Ingress{Collector: collector, Store: store, ScopeID: "user-1"}, "127.0.0.1:0")
+	controller.SetIngress(&Ingress{Collector: collector, Store: store, ScopeID: "user-1", Token: "test-token"}, "127.0.0.1:0")
 	if err := controller.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	defer controller.Stop()
 	base := "http://" + controller.Addr()
-	grantBody := postJSON(t, base+"/behavior/grant", `{"source":"own_focus","device_id":"desktop"}`)
+	bare := postJSON(t, base+"/behavior/grant", "", `{"source":"own_focus","device_id":"desktop","confirm":true}`)
+	if !bytes.Contains(bare, []byte("unauthorized")) && !bytes.Contains(bare, []byte("Unauthorized")) {
+		t.Fatalf("missing token was accepted: %s", bare)
+	}
+	grantBody := postJSON(t, base+"/behavior/grant", "test-token", `{"source":"own_focus","device_id":"desktop","confirm":true}`)
 	var grant struct {
 		Generation uint64 `json:"generation"`
 		Authorized bool   `json:"authorized"`
@@ -46,12 +50,12 @@ func TestIngressFocusBecomesProposalWithoutManualSeal(t *testing.T) {
 	if err := json.Unmarshal(grantBody, &grant); err != nil || !grant.Authorized || grant.Generation == 0 {
 		t.Fatalf("grant response %s err=%v", grantBody, err)
 	}
-	refused := postJSON(t, base+"/behavior/events", `{"event_id":"missing","source":"own_focus","app_id":"lucky-agent","summary":"LuckyAgent window focused","grant_generation":0}`)
+	refused := postJSON(t, base+"/behavior/events", "test-token", `{"event_id":"missing","source":"own_focus","app_id":"lucky-agent","summary":"LuckyAgent window focused","grant_generation":0}`)
 	if bytes.Contains(refused, []byte(`"accepted":true`)) || bytes.Contains(refused, []byte(`"accepted": true`)) {
 		t.Fatalf("zero generation was accepted: %s", refused)
 	}
 	event := `{"event_id":"focus-http-1","device_id":"desktop","source":"own_focus","app_id":"lucky-agent","summary":"LuckyAgent window focused","grant_generation":` + itoa(grant.Generation) + `}`
-	accepted := postJSON(t, base+"/behavior/events", event)
+	accepted := postJSON(t, base+"/behavior/events", "test-token", event)
 	if !bytes.Contains(accepted, []byte(`"accepted":true`)) && !bytes.Contains(accepted, []byte(`"accepted": true`)) {
 		t.Fatalf("event refused: %s", accepted)
 	}
@@ -70,20 +74,32 @@ func TestIngressFocusBecomesProposalWithoutManualSeal(t *testing.T) {
 	if _, err := collector.RevokeDevice(ctx, "user-1", SourceOwnFocus, "desktop", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	again := postJSON(t, base+"/behavior/events", event)
-	if bytes.Contains(again, []byte(`"accepted":true`)) || bytes.Contains(again, []byte(`"accepted": true`)) {
-		t.Fatalf("revoked generation was accepted: %s", again)
+	again := postJSON(t, base+"/behavior/events", "test-token", event)
+	if bytes.Contains(again, []byte(`"inserted":true`)) || bytes.Contains(again, []byte(`"inserted": true`)) {
+		t.Fatalf("revoked generation inserted a new event: %s", again)
+	}
+	fresh := postJSON(t, base+"/behavior/events", "test-token", `{"event_id":"focus-after-revoke","device_id":"desktop","source":"own_focus","app_id":"lucky-agent","summary":"LuckyAgent window focused","grant_generation":`+itoa(grant.Generation)+`}`)
+	if bytes.Contains(fresh, []byte(`"inserted":true`)) || bytes.Contains(fresh, []byte(`"inserted": true`)) {
+		t.Fatalf("new event after revoke was stored: %s", fresh)
 	}
 	if llm.calls != 1 {
 		t.Fatalf("revoke started another model call: %d", llm.calls)
 	}
 }
 
-func postJSON(t *testing.T, url, body string) []byte {
+func postJSON(t *testing.T, url, token, body string) []byte {
 	t.Helper()
 	var last error
 	for i := 0; i < 20; i++ {
-		resp, err := http.Post(url, "application/json", bytes.NewBufferString(body))
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewBufferString(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			last = err
 			time.Sleep(20 * time.Millisecond)

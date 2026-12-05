@@ -17,6 +17,7 @@ type Ingress struct {
 	Collector *Collector
 	Store     *Store
 	ScopeID   string
+	Token     string
 }
 
 func (n *Ingress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -24,14 +25,32 @@ func (n *Ingress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "behavior ingress is not configured", http.StatusServiceUnavailable)
 		return
 	}
+	if !n.allow(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	switch r.URL.Path {
 	case "/behavior/grant":
 		n.grant(w, r)
+	case "/behavior/grant/status":
+		n.grantStatus(w, r)
 	case "/behavior/events":
 		n.event(w, r)
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// Token is the runtime API key. An empty token refuses every request, so a
+// focus callback cannot authorize itself on an unconfigured ingress.
+func (n *Ingress) allow(r *http.Request) bool {
+	token := strings.TrimSpace(n.Token)
+	if token == "" || r == nil {
+		return false
+	}
+	got := strings.TrimSpace(r.Header.Get("Authorization"))
+	got = strings.TrimPrefix(got, "Bearer ")
+	return got == token
 }
 
 func (n *Ingress) grant(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +61,7 @@ func (n *Ingress) grant(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Source   string `json:"source"`
 		DeviceID string `json:"device_id"`
+		Confirm  bool   `json:"confirm"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -55,12 +75,40 @@ func (n *Ingress) grant(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"generation": 0, "authorized": false, "reason": "unavailable"})
 		return
 	}
+	if !body.Confirm {
+		writeJSON(w, map[string]any{"generation": 0, "authorized": false, "reason": "confirm is required"})
+		return
+	}
 	generation, err := n.Collector.AuthorizeDevice(r.Context(), n.ScopeID, kind, body.DeviceID, time.Now().UTC())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, map[string]any{"generation": generation, "authorized": true})
+}
+
+func (n *Ingress) grantStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	deviceID := r.URL.Query().Get("device_id")
+	if deviceID == "" && r.Body != nil {
+		var body struct {
+			DeviceID string `json:"device_id"`
+			Source   string `json:"source"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		deviceID = body.DeviceID
+	}
+	generation, authorized, paused, err := n.Store.DeviceGrantState(r.Context(), n.ScopeID, string(SourceOwnFocus), deviceID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"generation": generation, "authorized": authorized, "paused": paused,
+	})
 }
 
 func (n *Ingress) event(w http.ResponseWriter, r *http.Request) {
@@ -93,7 +141,9 @@ func (n *Ingress) event(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"accepted": false, "reason": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]any{"accepted": inserted})
+	// A repeated event_id is already stored. ACK it so the desktop drops the
+	// queue entry and does not count it again.
+	writeJSON(w, map[string]any{"accepted": true, "inserted": inserted})
 }
 
 func writeJSON(w http.ResponseWriter, payload any) {

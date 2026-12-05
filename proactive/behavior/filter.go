@@ -37,6 +37,20 @@ type Filter struct {
 
 var sensitiveText = regexp.MustCompile(`(?i)(api[_-]?key|secret|password|passwd|token|bearer)\s*[:=]\s*\S+`)
 
+// RedactContext screens one session line before it can enter a provider
+// prompt. A line that still contains a secret after redaction is dropped.
+func RedactContext(text string) (string, bool) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", false
+	}
+	cleaned := sensitiveText.ReplaceAllString(text, "[redacted]")
+	if sensitiveText.MatchString(cleaned) || strings.Contains(strings.ToLower(cleaned), "sk-") {
+		return "", false
+	}
+	return cleaned, true
+}
+
 // Accept reports whether the event may be stored. The second result is the
 // drop reason when it may not.
 func (f *Filter) Accept(event BehaviorEvent) (bool, DropReason) {

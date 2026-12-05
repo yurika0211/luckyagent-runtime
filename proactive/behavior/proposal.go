@@ -46,30 +46,41 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ResearchProposal{}, false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 	var snapshotID, source, deviceID string
+	var grantGeneration uint64
 	var validUntil time.Time
-	err := s.db.QueryRowContext(ctx, `
-		SELECT s.snapshot_id, s.valid_until, s.source, s.device_id
+	err = tx.QueryRowContext(ctx, `
+		SELECT s.snapshot_id, s.valid_until, s.source, s.device_id, s.grant_generation
 		FROM intent_snapshot_head AS h
 		JOIN intent_snapshots AS s ON s.snapshot_id = h.snapshot_id
-		WHERE h.scope_id = ? AND h.seq = ?`, scopeID, seq).Scan(&snapshotID, scanTime(&validUntil), &source, &deviceID)
+		WHERE h.scope_id = ? AND h.seq = ?`, scopeID, seq).Scan(
+		&snapshotID, scanTime(&validUntil), &source, &deviceID, &grantGeneration)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !validUntil.After(now)) {
 		return ResearchProposal{}, false, nil
 	}
 	if err != nil {
 		return ResearchProposal{}, false, err
 	}
-	var headID string
-	err = s.db.QueryRowContext(ctx, `
-		SELECT snapshot_id FROM intent_snapshot_head WHERE scope_id = ?`, scopeID).Scan(&headID)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && headID != snapshotID) {
+	var live uint64
+	var authorized, paused int
+	err = tx.QueryRowContext(ctx, `
+		SELECT generation, authorized, paused FROM behavior_grants
+		WHERE scope_id = ? AND source = ? AND device_id = ?`,
+		scopeID, source, deviceKey(deviceID)).Scan(&live, &authorized, &paused)
+	if errors.Is(err, sql.ErrNoRows) || authorized != 1 || paused != 0 || live != grantGeneration {
 		return ResearchProposal{}, false, nil
 	}
 	if err != nil {
-		return ResearchProposal{}, false, err
-	}
-	_, authorized, err := s.deviceGrant(ctx, scopeID, source, deviceKey(deviceID))
-	if err != nil || !authorized {
 		return ResearchProposal{}, false, err
 	}
 	if intent.Unknown || strings.TrimSpace(intent.Question) == "" || len(intent.Acceptance()) == 0 {
@@ -91,7 +102,7 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	if err != nil {
 		return ResearchProposal{}, false, err
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO behavior_proposals (scope_id, fingerprint, proposal_id, snapshot_seq, body, open)
 		VALUES (?, ?, ?, ?, ?, 1)
 		ON CONFLICT(scope_id, fingerprint) DO NOTHING`,
@@ -103,6 +114,10 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	if err != nil {
 		return ResearchProposal{}, false, err
 	}
+	if err := tx.Commit(); err != nil {
+		return ResearchProposal{}, false, err
+	}
+	committed = true
 	if n == 1 {
 		return proposal, true, nil
 	}
