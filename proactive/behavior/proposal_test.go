@@ -2,6 +2,7 @@ package behavior
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -45,7 +46,7 @@ func TestSameFingerprintProducesOneProposal(t *testing.T) {
 		Project: " desk ", Goal: "Fix   the build", Question: "Why does cargo test fail",
 		AcceptanceCriteria: []string{"name the failing crate"}, Evidence: []string{"e2"},
 	})
-	if err != nil || !ok || !second.MergeIntoExisting || second.ProposalID != "" {
+	if err != nil || !ok || !second.MergeIntoExisting || second.ProposalID != first.ProposalID || second.Outcome != OutcomeMerged {
 		t.Fatalf("same fingerprint created another proposal: %+v err=%v", second, err)
 	}
 	if second.Fingerprint != first.Fingerprint {
@@ -57,6 +58,26 @@ func TestSameFingerprintProducesOneProposal(t *testing.T) {
 	}
 	if rows != 1 {
 		t.Fatalf("proposal rows = %d", rows)
+	}
+	var body string
+	if err := store.db.QueryRow(`SELECT body FROM behavior_proposals`).Scan(&body); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body, "e1") || !strings.Contains(body, "e2") {
+		t.Fatalf("merge did not keep both evidence quotes: %s", body)
+	}
+	third, ok, err := store.Opportunity(ctx, "user-1", 1, Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the failing crate"}, Evidence: []string{"e2"},
+	})
+	if err != nil || !ok || third.ProposalID != first.ProposalID {
+		t.Fatalf("repeat merge: %+v err=%v", third, err)
+	}
+	if err := store.db.QueryRow(`SELECT body FROM behavior_proposals`).Scan(&body); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(body, "e2") != 1 {
+		t.Fatalf("repeat merge duplicated evidence: %s", body)
 	}
 }
 

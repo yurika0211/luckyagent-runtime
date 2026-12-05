@@ -45,6 +45,8 @@ type Controller struct {
 	done    chan struct{}
 	running bool
 	lastErr error
+	// lastOutcome is the latest consume result. It is not the consumed flag.
+	lastOutcome string
 
 	ingress *Ingress
 	addr    string
@@ -67,6 +69,21 @@ func (c *Controller) LastError() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.lastErr
+}
+
+// LastOutcome is why the latest snapshot was or was not turned into a proposal.
+// Values match ResearchProposal.Outcome, plus skipped_not_head, skipped_expired,
+// and skipped_unauthorized for rows this pass did not apply.
+func (c *Controller) LastOutcome() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastOutcome
+}
+
+func (c *Controller) noteOutcome(outcome string) {
+	c.mu.Lock()
+	c.lastOutcome = outcome
+	c.mu.Unlock()
 }
 
 // NewController requires a store, a model, and settings that pass Validate.
@@ -331,6 +348,7 @@ func (c *Controller) consumeDecided(ctx context.Context, now time.Time) error {
 	}
 	for _, snap := range snaps {
 		if !snap.ValidUntil.After(now) {
+			c.noteOutcome("skipped_expired")
 			_ = c.store.MarkSnapshotConsumed(ctx, snap.SnapshotID)
 			continue
 		}
@@ -339,7 +357,10 @@ func (c *Controller) consumeDecided(ctx context.Context, now time.Time) error {
 			return err
 		}
 		if !ok || latest.SnapshotID != snap.SnapshotID {
-			_ = c.store.MarkSnapshotConsumed(ctx, snap.SnapshotID)
+			// An older head is not a control action. Leave it unconsumed so a
+			// later pass can see it if it becomes head again. Do not mark it
+			// consumed: that hid a valid head behind an older row.
+			c.noteOutcome("waiting_not_head")
 			continue
 		}
 		_, authorized, err := c.store.deviceGrant(ctx, snap.ScopeID, snap.Source, deviceKey(snap.DeviceID))
@@ -347,12 +368,24 @@ func (c *Controller) consumeDecided(ctx context.Context, now time.Time) error {
 			return err
 		}
 		if !authorized {
+			c.noteOutcome("skipped_unauthorized")
 			continue
 		}
+		applied := false
 		for _, intent := range snap.Intents {
-			if _, _, err := c.store.OpportunityAt(ctx, snap.ScopeID, snap.Seq, intent, now); err != nil {
+			proposal, wrote, err := c.store.OpportunityAt(ctx, snap.ScopeID, snap.Seq, intent, now)
+			if err != nil {
 				return err
 			}
+			if proposal.Outcome != "" {
+				c.noteOutcome(proposal.Outcome)
+			}
+			if wrote {
+				applied = true
+			}
+		}
+		if !applied {
+			continue
 		}
 		if err := c.store.MarkSnapshotConsumed(ctx, snap.SnapshotID); err != nil {
 			return err

@@ -25,7 +25,19 @@ type ResearchProposal struct {
 	Evidence          []string
 	SnapshotSeq       uint64
 	MergeIntoExisting bool
+	// Outcome names why this call wrote, merged, or wrote nothing.
+	// consumed on the snapshot is not this value.
+	Outcome string
 }
+
+const (
+	OutcomeCreated       = "created"
+	OutcomeMerged        = "merged"
+	OutcomeNotHead       = "not_head"
+	OutcomeExpired       = "expired"
+	OutcomeUnauthorized  = "unauthorized"
+	OutcomeNotActionable = "not_actionable"
+)
 
 // Opportunity reads one intent and persists the proposal. Unknown, or an
 // intent with no concrete question and no acceptance criteria, produces no
@@ -65,8 +77,11 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 		JOIN intent_snapshots AS s ON s.snapshot_id = h.snapshot_id
 		WHERE h.scope_id = ? AND h.seq = ?`, scopeID, seq).Scan(
 		&snapshotID, scanTime(&validUntil), &source, &deviceID, &grantGeneration)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && !validUntil.After(now)) {
-		return ResearchProposal{}, false, nil
+	if errors.Is(err, sql.ErrNoRows) {
+		return ResearchProposal{Outcome: OutcomeNotHead}, false, nil
+	}
+	if err == nil && !validUntil.After(now) {
+		return ResearchProposal{Outcome: OutcomeExpired}, false, nil
 	}
 	if err != nil {
 		return ResearchProposal{}, false, err
@@ -78,13 +93,13 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 		WHERE scope_id = ? AND source = ? AND device_id = ?`,
 		scopeID, source, deviceKey(deviceID)).Scan(&live, &authorized, &paused)
 	if errors.Is(err, sql.ErrNoRows) || authorized != 1 || paused != 0 || live != grantGeneration {
-		return ResearchProposal{}, false, nil
+		return ResearchProposal{Outcome: OutcomeUnauthorized}, false, nil
 	}
 	if err != nil {
 		return ResearchProposal{}, false, err
 	}
 	if intent.Unknown || strings.TrimSpace(intent.Question) == "" || len(intent.Acceptance()) == 0 {
-		return ResearchProposal{}, false, nil
+		return ResearchProposal{Outcome: OutcomeNotActionable}, false, nil
 	}
 	fingerprint := Fingerprint(intent.Project, intent.Goal, intent.Question)
 	proposal := ResearchProposal{
@@ -114,16 +129,57 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	if err != nil {
 		return ResearchProposal{}, false, err
 	}
+	if n == 1 {
+		if err := tx.Commit(); err != nil {
+			return ResearchProposal{}, false, err
+		}
+		committed = true
+		proposal.Outcome = OutcomeCreated
+		return proposal, true, nil
+	}
+	// The row already exists. Append evidence that is not already stored
+	// and return the stored proposal id. A second merge of the same quote
+	// does not grow the list.
+	var storedID, storedBody string
+	err = tx.QueryRowContext(ctx, `
+		SELECT proposal_id, body FROM behavior_proposals
+		WHERE scope_id = ? AND fingerprint = ?`, scopeID, fingerprint).Scan(&storedID, &storedBody)
+	if err != nil {
+		return ResearchProposal{}, false, err
+	}
+	var stored ResearchProposal
+	if err := json.Unmarshal([]byte(storedBody), &stored); err != nil {
+		return ResearchProposal{}, false, err
+	}
+	seen := map[string]bool{}
+	for _, item := range stored.Evidence {
+		seen[item] = true
+	}
+	for _, item := range proposal.Evidence {
+		if item == "" || seen[item] {
+			continue
+		}
+		seen[item] = true
+		stored.Evidence = append(stored.Evidence, item)
+	}
+	stored.MergeIntoExisting = true
+	stored.Outcome = OutcomeMerged
+	stored.ProposalID = storedID
+	merged, err := json.Marshal(stored)
+	if err != nil {
+		return ResearchProposal{}, false, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE behavior_proposals SET body = ?
+		WHERE scope_id = ? AND fingerprint = ?`,
+		string(merged), scopeID, fingerprint); err != nil {
+		return ResearchProposal{}, false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return ResearchProposal{}, false, err
 	}
 	committed = true
-	if n == 1 {
-		return proposal, true, nil
-	}
-	proposal.ProposalID = ""
-	proposal.MergeIntoExisting = true
-	return proposal, true, nil
+	return stored, true, nil
 }
 
 // Fingerprint is the normalized project, goal, and question. Two intents with

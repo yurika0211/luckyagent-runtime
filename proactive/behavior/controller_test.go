@@ -187,6 +187,111 @@ func TestUploadOffAndBudgetStopTheModel(t *testing.T) {
 	}
 }
 
+func TestSameIntentKeepsOneProposalAndADifferentIntentAddsAnother(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 21, 10, 0, 0, time.UTC)
+	collector := newCollector(t, store)
+	generation, err := collector.Authorize(ctx, "user-1", SourceOwnFocus, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := func(id, summary string, at time.Time) {
+		t.Helper()
+		if _, err := collector.Record(ctx, Observation{
+			EventID: id, Source: SourceOwnFocus, AppID: "lucky-agent",
+			ScopeID: "user-1", Summary: summary,
+			GrantGeneration: generation, ObservedAt: at,
+		}, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record("same-1", "LuckyAgent window focused", now)
+	record("same-2", "LuckyAgent window focused again", now.Add(time.Second))
+	same := `{
+		"project":"desktop","goal":"notice own focus","question":"which window was focused",
+		"confidence":0.9,"evidence":["LuckyAgent window focused"],
+		"acceptance_criteria":["proposal quotes the summary"]
+	}`
+	other := `{
+		"project":"desktop","goal":"notice own focus","question":"which window was blurred",
+		"confidence":0.9,"evidence":["LuckyAgent window blurred"],
+		"acceptance_criteria":["proposal quotes the blur"]
+	}`
+	llm := &recordingProvider{content: same}
+	model := &ProviderModel{Provider: llm, Store: store, IntentValid: time.Hour, ObservedUntil: now}
+	size, tokens, conc := 1, 1000, 1
+	ttl, valid, task := time.Hour, time.Hour, time.Hour
+	settings := Settings{
+		Enabled: true, BatchSize: &size, EventTTL: &ttl, IntentValid: &valid,
+		TaskValidity: &task, DailyTokenLimit: &tokens, BackgroundMaxConcurrency: &conc,
+	}
+	controller, err := NewController(store, settings, model, nil, "user-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller.now = func() time.Time { return now }
+	if err := store.SetUpload(ctx, "user-1", true, utc(now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if controller.LastOutcome() != OutcomeCreated {
+		t.Fatalf("first outcome = %s", controller.LastOutcome())
+	}
+	record("same-3", "LuckyAgent window focused", now.Add(2*time.Second))
+	if err := controller.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if controller.LastOutcome() != OutcomeMerged {
+		t.Fatalf("second same intent outcome = %s", controller.LastOutcome())
+	}
+	var rows int
+	var body string
+	if err := store.db.QueryRow(`SELECT COUNT(*), body FROM behavior_proposals`).Scan(&rows, &body); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 || !strings.Contains(body, "LuckyAgent window focused") {
+		t.Fatalf("same intent rows=%d body=%s", rows, body)
+	}
+	llm.content = other
+	if _, err := store.db.Exec(`DELETE FROM behavior_events WHERE batch_id IS NULL`); err != nil {
+		t.Fatal(err)
+	}
+	record("other-1", "LuckyAgent window blurred", now.Add(3*time.Second))
+	if err := controller.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if controller.LastOutcome() != OutcomeCreated {
+		t.Fatalf("different intent outcome = %s last=%v", controller.LastOutcome(), controller.LastError())
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM behavior_proposals`).Scan(&rows); err != nil || rows != 2 {
+		t.Fatalf("different intent rows=%d err=%v", rows, err)
+	}
+	// An older snapshot is not the head. Consuming again must not add evidence.
+	if _, err := store.db.Exec(`UPDATE intent_snapshots SET consumed = 0 WHERE seq = 1`); err != nil {
+		t.Fatal(err)
+	}
+	before := body
+	if err := store.db.QueryRow(`SELECT body FROM behavior_proposals WHERE snapshot_seq = 1`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var after string
+	if err := store.db.QueryRow(`SELECT body FROM behavior_proposals WHERE snapshot_seq = 1`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("old head changed the proposal\nbefore %s\nafter %s", before, after)
+	}
+	if controller.LastOutcome() != "waiting_not_head" {
+		t.Fatalf("old head outcome = %s", controller.LastOutcome())
+	}
+}
+
 func TestDecidedSnapshotSurvivesRestartIntoAProposal(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "behavior.db")
