@@ -49,9 +49,11 @@ type Controller struct {
 	ingress *Ingress
 	addr    string
 	listen  net.Listener
-	// reserveTokens is the pre-call reservation. Zero uses one token so an
-	// unconfigured controller still has a budget gate.
-	reserveTokens int
+	// inputTokens estimates the prompt. outputLimit is the configured reply
+	// cap. Their sum is reserved before the call. Zero outputLimit refuses
+	// the call instead of reserving one token.
+	inputTokens int
+	outputLimit int
 }
 
 func (c *Controller) note(err error) {
@@ -88,14 +90,47 @@ func NewController(store *Store, settings Settings, model Model, source ContextS
 	return &Controller{
 		store: store, settings: settings, model: model, context: source,
 		scopeID: scopeID, now: func() time.Time { return time.Now().UTC() },
+		inputTokens: estimateInput(settings), outputLimit: defaultOutputLimit(settings),
 	}, nil
 }
 
-// SetReservation is the token count reserved before one model call. The
-// provider total replaces it after the call returns.
-func (c *Controller) SetReservation(tokens int) {
+// defaultOutputLimit keeps a call inside the daily budget when that budget
+// is smaller than the reply cap. Production startup replaces it with the
+// configured max_output_tokens.
+func defaultOutputLimit(settings Settings) int {
+	const cap = 256
+	if settings.DailyTokenLimit != nil && *settings.DailyTokenLimit > 0 && *settings.DailyTokenLimit < cap {
+		room := *settings.DailyTokenLimit - estimateInput(settings)
+		if room < 1 {
+			return 1
+		}
+		return room
+	}
+	return cap
+}
+
+// estimateInput counts the fixed prompt plus one summary line per event.
+// Four characters approximate one token.
+func estimateInput(settings Settings) int {
+	lines := 1
+	if settings.BatchSize != nil && *settings.BatchSize > 0 {
+		lines = *settings.BatchSize
+	}
+	chars := 96 + lines*len("LuckyAgent window focused")
+	tokens := chars / 4
+	if tokens < 1 {
+		return 1
+	}
+	return tokens
+}
+
+// SetReservation reserves input plus the output cap before one model call.
+// The provider total replaces that sum after the call returns. A non-positive
+// output cap leaves the call unreserved, and RunOnce then refuses it.
+func (c *Controller) SetReservation(input, outputLimit int) {
 	c.mu.Lock()
-	c.reserveTokens = tokens
+	c.inputTokens = input
+	c.outputLimit = outputLimit
 	c.mu.Unlock()
 }
 
@@ -208,6 +243,7 @@ func (c *Controller) RunOnce(ctx context.Context) error {
 	if _, err := c.store.RecoverStaleProcessing(ctx, c.scopeID, now.Add(-2*time.Minute)); err != nil {
 		return err
 	}
+	// Already decided snapshots become proposals before any new reservation.
 	if err := c.consumeDecided(ctx, now); err != nil {
 		return err
 	}
@@ -217,6 +253,11 @@ func (c *Controller) RunOnce(ctx context.Context) error {
 	}
 	if len(batches) == 0 {
 		return nil
+	}
+	// A decided snapshot must become a proposal even when the next model
+	// call cannot reserve tokens.
+	if err := c.consumeDecided(ctx, now); err != nil {
+		return err
 	}
 	upload, err := c.store.UploadEnabled(ctx, c.scopeID)
 	if err != nil {
@@ -232,21 +273,26 @@ func (c *Controller) RunOnce(ctx context.Context) error {
 		}
 		if !upload {
 			c.note(ErrUploadDisabled{})
-			return nil
+			return c.consumeDecided(ctx, now)
 		}
 		c.mu.Lock()
-		reserve := c.reserveTokens
+		input, outputLimit := c.inputTokens, c.outputLimit
 		c.mu.Unlock()
-		if reserve <= 0 {
-			reserve = 1
+		if input < 0 {
+			input = 0
 		}
+		if outputLimit <= 0 {
+			c.note(fmt.Errorf("behavior: output token limit is required before a model call"))
+			return c.consumeDecided(ctx, now)
+		}
+		reserve := input + outputLimit
 		allowed, err := c.store.TryConsumeBudget(ctx, c.scopeID, reserve, limit, now)
 		if err != nil {
 			return err
 		}
 		if !allowed {
 			c.note(fmt.Errorf("behavior: daily token budget is exhausted"))
-			return nil
+			return c.consumeDecided(ctx, now)
 		}
 		grant := Grant{UploadEnabled: upload, Now: c.now, Current: func(scope string) (uint64, bool, error) {
 			return c.store.deviceGrant(ctx, scope, batch.Source, deviceKey(batch.DeviceID))
@@ -260,9 +306,9 @@ func (c *Controller) RunOnce(ctx context.Context) error {
 			c.note(err)
 			continue
 		}
-		actual := reserve
+		actual := -1
 		if reporter, ok := c.model.(TokenReporter); ok {
-			if used, reported := reporter.LastTokenUsage(); reported {
+			if used, reported := reporter.LastTokenUsage(); reported && used >= 0 {
 				actual = used
 			}
 		}

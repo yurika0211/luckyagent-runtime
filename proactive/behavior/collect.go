@@ -150,10 +150,22 @@ func (c *Collector) Record(ctx context.Context, obs Observation, now time.Time) 
 		GrantGeneration: obs.GrantGeneration,
 		ObservedAt:      obs.ObservedAt, ReceivedAt: now, ExpiresAt: now.Add(c.ttl),
 	}
-	if ok, _ := c.filter.Accept(event); !ok {
-		return false, nil
+	if ok, reason := c.filter.Accept(event); !ok {
+		return false, DropError{Reason: reason}
 	}
 	return c.store.InsertAuthorized(ctx, event)
+}
+
+// DropError is a filter refusal. The event was not stored.
+type DropError struct {
+	Reason DropReason
+}
+
+func (e DropError) Error() string {
+	if e.Reason == "" {
+		return "behavior: event dropped"
+	}
+	return "behavior: event dropped: " + string(e.Reason)
 }
 
 // Wizard is the status list. Unauthorized sources stay off. An unavailable

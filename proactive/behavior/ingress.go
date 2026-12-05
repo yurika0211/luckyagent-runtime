@@ -151,13 +151,26 @@ func (n *Ingress) event(w http.ResponseWriter, r *http.Request) {
 		AppID: body.AppID, Summary: body.Summary, ScopeID: n.ScopeID,
 		GrantGeneration: body.GrantGeneration, ObservedAt: time.Now().UTC(),
 	}, time.Now().UTC())
-	if err != nil {
-		writeJSON(w, map[string]any{"accepted": false, "reason": err.Error()})
+	var dropped DropError
+	if errors.As(err, &dropped) {
+		writeJSON(w, map[string]any{"accepted": false, "inserted": false, "reason": string(dropped.Reason)})
 		return
 	}
-	// A repeated event_id is already stored. ACK it so the desktop drops the
-	// queue entry and does not count it again.
-	writeJSON(w, map[string]any{"accepted": true, "inserted": inserted})
+	if err != nil {
+		writeJSON(w, map[string]any{"accepted": false, "inserted": false, "reason": err.Error()})
+		return
+	}
+	if inserted {
+		writeJSON(w, map[string]any{"accepted": true, "inserted": true})
+		return
+	}
+	var rows int
+	qerr := n.Store.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM behavior_events WHERE event_id = ?`, body.EventID).Scan(&rows)
+	if qerr == nil && rows == 1 {
+		writeJSON(w, map[string]any{"accepted": true, "inserted": false, "duplicate": true})
+		return
+	}
+	writeJSON(w, map[string]any{"accepted": false, "inserted": false, "reason": "unauthorized_source"})
 }
 
 func writeJSON(w http.ResponseWriter, payload any) {

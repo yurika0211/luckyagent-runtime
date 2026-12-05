@@ -36,6 +36,22 @@ func TestBudgetReservationSettlesAndReleases(t *testing.T) {
 	if err != nil || ok {
 		t.Fatalf("exhausted reserve was allowed: ok=%v err=%v", ok, err)
 	}
+	ok, err = store.TryConsumeBudget(ctx, "user-1", 2, 6, now)
+	if err != nil || !ok {
+		t.Fatalf("room for the overage case: ok=%v err=%v", ok, err)
+	}
+	if err := store.SettleBudget(ctx, "user-1", 2, 9, 6, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`SELECT tokens FROM behavior_budget WHERE scope_id = 'user-1'`).Scan(&used); err != nil || used != 11 {
+		t.Fatalf("overage was hidden: used=%d err=%v", used, err)
+	}
+	if err := store.SettleBudget(ctx, "user-1", 2, -1, 6, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`SELECT tokens FROM behavior_budget WHERE scope_id = 'user-1'`).Scan(&used); err != nil || used != 11 {
+		t.Fatalf("unknown cost changed the total: used=%d err=%v", used, err)
+	}
 }
 
 func TestConcurrentReservationsDoNotPassTheLimit(t *testing.T) {

@@ -73,10 +73,40 @@ func TestEnabledBehaviorRecordsThroughTheStartupCollector(t *testing.T) {
 		EventID: "vault", Source: behavior.SourceOwnFocus, AppID: "KeePassXC",
 		ScopeID: "user-1", Summary: "editing", GrantGeneration: 1, ObservedAt: now,
 	}, now)
-	if err != nil || sensitive {
-		t.Fatalf("startup filter skipped sensitive app: inserted=%v err=%v", sensitive, err)
+	if sensitive {
+		t.Fatalf("startup filter stored a sensitive app")
+	}
+	if err == nil {
+		t.Fatal("startup filter returned no drop error")
 	}
 }
+
+func TestRevokedUploadStaysOffAcrossStartup(t *testing.T) {
+	home := t.TempDir()
+	cfg := enabledBehaviorConfig()
+	cfg.UploadEnabled = true
+	cfg.MaxOutputTokens = intPtr(128)
+	store, _, controller, err := StartBehaviorPipeline(home, config.ProactiveConfig{}, cfg, fakeChat{}, nil)
+	if err != nil || controller == nil {
+		t.Fatalf("first start: %v", err)
+	}
+	ctx := context.Background()
+	if err := store.SetUpload(ctx, "user-1", false, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+	store, _, controller, err = StartBehaviorPipeline(home, config.ProactiveConfig{}, cfg, fakeChat{}, nil)
+	if err != nil || controller == nil {
+		t.Fatalf("restart: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	state, err := store.UploadState(ctx, "user-1")
+	if err != nil || !state.Exists || state.Enabled {
+		t.Fatalf("revoked upload was reopened: %+v err=%v", state, err)
+	}
+}
+
+func intPtr(n int) *int { return &n }
 
 func writeBehaviorConfig(t *testing.T, home, body string) {
 	t.Helper()

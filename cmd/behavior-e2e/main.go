@@ -47,7 +47,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	controller.SetReservation(3)
+	controller.SetReservation(32, 256)
 	if err := store.SetUpload(context.Background(), "e2e-user", true, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

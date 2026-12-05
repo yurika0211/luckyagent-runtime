@@ -134,7 +134,7 @@ func TestUploadOffAndBudgetStopTheModel(t *testing.T) {
 	}
 	llm := &recordingProvider{content: `{"project":"p","goal":"g","question":"q","confidence":0.5,"evidence":["LuckyAgent window focused"],"acceptance_criteria":["x"]}`}
 	model := &ProviderModel{Provider: llm, Store: store, IntentValid: time.Hour, ObservedUntil: now}
-	size, tokens, conc := 1, 4, 1
+	size, tokens, conc := 1, 20, 1
 	ttl, valid, task := time.Hour, time.Hour, time.Hour
 	controller, err := NewController(store, Settings{
 		Enabled: true, BatchSize: &size, EventTTL: &ttl, IntentValid: &valid,
@@ -144,7 +144,7 @@ func TestUploadOffAndBudgetStopTheModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	controller.now = func() time.Time { return now }
-	controller.SetReservation(4)
+	controller.SetReservation(0, 17)
 	if err := controller.RunOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +213,7 @@ func TestDecidedSnapshotSurvivesRestartIntoAProposal(t *testing.T) {
 	}
 	llm := &recordingProvider{content: `{"project":"p","goal":"g","question":"q","confidence":0.5,"evidence":["LuckyAgent window focused"],"acceptance_criteria":["still there"]}`}
 	model := &ProviderModel{Provider: llm, Store: store, IntentValid: time.Hour, ObservedUntil: now}
-	size, tokens, conc := 1, 10, 1
+	size, tokens, conc := 1, 1000, 1
 	ttl, valid, task := time.Hour, time.Hour, time.Hour
 	settings := Settings{
 		Enabled: true, BatchSize: &size, EventTTL: &ttl, IntentValid: &valid,
@@ -255,7 +255,7 @@ func TestDecidedSnapshotSurvivesRestartIntoAProposal(t *testing.T) {
 	}
 	var proposalID string
 	if err := reopened.db.QueryRow(`SELECT proposal_id FROM behavior_proposals`).Scan(&proposalID); err != nil || proposalID == "" {
-		t.Fatalf("restart did not consume the decided snapshot: %v", err)
+		t.Fatalf("restart did not consume the decided snapshot: %v last=%v", err, again.LastError())
 	}
 }
 

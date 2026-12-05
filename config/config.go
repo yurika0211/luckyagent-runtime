@@ -555,10 +555,16 @@ type BehaviorConfig struct {
 	BackgroundMaxConcurrency *int   `json:"background_max_concurrency,omitempty"`
 	ScopeID                  string `json:"scope_id,omitempty"`
 	UploadEnabled            bool   `json:"upload_enabled,omitempty"`
-	Model                    string `json:"model,omitempty"`
+	// MaxOutputTokens is the reply cap reserved with the prompt estimate.
+	// Empty refuses a model call. It is not filled from the chat max_tokens.
+	MaxOutputTokens *int   `json:"max_output_tokens,omitempty"`
+	Model           string `json:"model,omitempty"`
 	// ListenAddr is the loopback behavior ingress. Empty means 127.0.0.1:8766.
 	// The stored upload row remains the authority after start.
 	ListenAddr string `json:"listen_addr,omitempty"`
+	// Token is the bearer the desktop sends. It is not the model API key.
+	// Empty refuses every ingress request.
+	Token string `json:"token,omitempty"`
 }
 
 // ProactiveConfig controls the proactive state estimator and gate. It is
@@ -2030,6 +2036,11 @@ func cloneConfig(in *Config) *Config {
 	}
 	cp := *in
 	cp.MCP = in.MCP.Clone()
+	if in.Behavior.MaxOutputTokens != nil {
+		n := *in.Behavior.MaxOutputTokens
+		cp.Behavior.MaxOutputTokens = &n
+	}
+
 	if in.Extra != nil {
 		cp.Extra = make(map[string]string, len(in.Extra))
 		for k, v := range in.Extra {

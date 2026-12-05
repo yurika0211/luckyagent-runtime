@@ -471,19 +471,22 @@ func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig, behavi
 		_ = store.Close()
 		return nil, nil, nil, err
 	}
-	// The upload row is the authority. The config value only seeds a missing
-	// row so a later revoke can turn it off without rebuilding the controller.
-	seeded, err := store.UploadEnabled(context.Background(), scopeID)
+	// A missing upload row may be seeded from config. An existing row, including
+	// an explicit off, is the authority and survives a restart.
+	state, err := store.UploadState(context.Background(), scopeID)
 	if err != nil {
 		_ = store.Close()
 		return nil, nil, nil, err
 	}
-	if !seeded && behaviorCfg.UploadEnabled {
+	if !state.Exists && behaviorCfg.UploadEnabled {
 		if err := store.SetUpload(context.Background(), scopeID, true, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			_ = store.Close()
 			return nil, nil, nil, err
 		}
 	}
+	// Reserve the prompt estimate plus the configured reply cap. A missing
+	// cap refuses the model call instead of reserving one token.
+	controller.SetReservation(estimateBehaviorInput(settings), outputCap(behaviorCfg))
 	addr := strings.TrimSpace(behaviorCfg.ListenAddr)
 	if addr == "" {
 		addr = "127.0.0.1:8766"
@@ -492,16 +495,40 @@ func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig, behavi
 		addr = "127.0.0.1:0"
 	}
 	controller.SetIngress(&behavior.Ingress{
-		Collector: collector, Store: store, ScopeID: scopeID, Token: behaviorToken(),
+		Collector: collector, Store: store, ScopeID: scopeID, Token: behaviorToken(behaviorCfg),
 	}, addr)
 	return store, collector, controller, nil
 }
 
-func behaviorToken() string {
-	for _, key := range []string{"LUCKYAGENT_BEHAVIOR_TOKEN", "LUCKYAGENT_API_KEY"} {
-		if token := strings.TrimSpace(os.Getenv(key)); token != "" {
-			return token
-		}
+// estimateBehaviorInput counts the fixed prompt plus one summary line per
+// event in a full batch. Four characters approximate one token.
+func estimateBehaviorInput(settings behavior.Settings) int {
+	const preamble = "Read the sanitized behavior summaries and recent context. Reply with one JSON object."
+	lines := 1
+	if settings.BatchSize != nil && *settings.BatchSize > 0 {
+		lines = *settings.BatchSize
+	}
+	chars := len(preamble) + lines*len("LuckyAgent window focused")
+	tokens := chars / 4
+	if tokens < 1 {
+		tokens = 1
+	}
+	return tokens
+}
+
+func outputCap(cfg config.BehaviorConfig) int {
+	if cfg.MaxOutputTokens != nil && *cfg.MaxOutputTokens > 0 {
+		return *cfg.MaxOutputTokens
+	}
+	return 0
+}
+
+func behaviorToken(cfg config.BehaviorConfig) string {
+	if token := strings.TrimSpace(os.Getenv("LUCKYAGENT_BEHAVIOR_TOKEN")); token != "" {
+		return token
+	}
+	if token := strings.TrimSpace(cfg.Token); token != "" {
+		return token
 	}
 	return ""
 }

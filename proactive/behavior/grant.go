@@ -143,18 +143,35 @@ func (s *Store) SetUpload(ctx context.Context, scopeID string, enabled bool, now
 	return err
 }
 
-// UploadEnabled reports the stored upload authorization. A missing row is off.
+// UploadState is the stored upload row. Exists is false when the scope has
+// never been decided. Enabled is false both for a missing row and for an
+// explicit revoke; callers that seed from config must use Exists.
+type UploadState struct {
+	Exists  bool
+	Enabled bool
+}
+
+// UploadEnabled reports whether upload is currently on. A missing row is off.
 func (s *Store) UploadEnabled(ctx context.Context, scopeID string) (bool, error) {
+	state, err := s.UploadState(ctx, scopeID)
+	if err != nil {
+		return false, err
+	}
+	return state.Enabled, nil
+}
+
+// UploadState reads the upload row without treating "never set" as "revoked".
+func (s *Store) UploadState(ctx context.Context, scopeID string) (UploadState, error) {
 	var enabled int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT enabled FROM behavior_upload WHERE scope_id = ?`, scopeID).Scan(&enabled)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return UploadState{}, nil
 	}
 	if err != nil {
-		return false, err
+		return UploadState{}, err
 	}
-	return enabled == 1, nil
+	return UploadState{Exists: true, Enabled: enabled == 1}, nil
 }
 
 // TryConsumeBudget reserves tokens for one model call. A later SettleBudget
@@ -204,15 +221,16 @@ func (s *Store) reserveBudget(ctx context.Context, scopeID string, tokens, limit
 	return true, nil
 }
 
-// SettleBudget replaces one reservation with the provider total. actual <= 0
-// releases the reservation. A provider that reports no usage keeps the
-// reservation. The stored day total never grows past limit.
+// SettleBudget replaces one reservation with the provider total. actual < 0
+// is an unknown cost and keeps the reservation. actual 0 releases it after a
+// failed call. A reported total above the daily limit is stored as that
+// total so the overage stays visible and the next call is refused.
 func (s *Store) SettleBudget(ctx context.Context, scopeID string, reserved, actual, limit int, now time.Time) error {
 	if reserved <= 0 {
 		return nil
 	}
 	if actual < 0 {
-		actual = 0
+		return nil
 	}
 	day := now.UTC().Format("2006-01-02")
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -234,9 +252,6 @@ func (s *Store) SettleBudget(ctx context.Context, scopeID string, reserved, actu
 	next := used - reserved + actual
 	if next < 0 {
 		next = 0
-	}
-	if limit > 0 && next > limit {
-		next = limit
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO behavior_budget (scope_id, day, tokens) VALUES (?, ?, ?)

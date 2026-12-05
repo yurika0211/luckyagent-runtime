@@ -83,8 +83,12 @@ func TestIngressFocusBecomesProposalWithoutManualSeal(t *testing.T) {
 		t.Fatalf("revoked generation inserted a new event: %s", again)
 	}
 	fresh := postJSON(t, base+"/behavior/events", "test-token", `{"event_id":"focus-after-revoke","device_id":"desktop","source":"own_focus","app_id":"lucky-agent","summary":"LuckyAgent window focused","grant_generation":`+itoa(grant.Generation)+`}`)
-	if bytes.Contains(fresh, []byte(`"inserted":true`)) || bytes.Contains(fresh, []byte(`"inserted": true`)) {
-		t.Fatalf("new event after revoke was stored: %s", fresh)
+	if bytes.Contains(fresh, []byte(`"accepted":true`)) || bytes.Contains(fresh, []byte(`"accepted": true`)) {
+		t.Fatalf("new event after revoke was accepted: %s", fresh)
+	}
+	filtered := postJSON(t, base+"/behavior/events", "test-token", `{"event_id":"focus-secret","device_id":"desktop","source":"own_focus","app_id":"lucky-agent","summary":"api_key=abc","grant_generation":`+itoa(grant.Generation)+`}`)
+	if !bytes.Contains(filtered, []byte("sensitive_text")) {
+		t.Fatalf("filtered event was not named: %s", filtered)
 	}
 	if llm.calls != 1 {
 		t.Fatalf("revoke started another model call: %d", llm.calls)
