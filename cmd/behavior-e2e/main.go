@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
@@ -36,7 +37,7 @@ func main() {
 		Store:       store,
 		IntentValid: time.Hour,
 	}
-	size, tokens, conc := 1, 100, 1
+	size, tokens, conc := envInt("LUCKYAGENT_BEHAVIOR_E2E_BATCH", 1), envInt("LUCKYAGENT_BEHAVIOR_E2E_TOKEN_LIMIT", 100), 1
 	ttl, valid, task := time.Hour, time.Hour, 24*time.Hour
 	controller, err := behavior.NewController(store, behavior.Settings{
 		Enabled: true, BatchSize: &size, EventTTL: &ttl, IntentValid: &valid,
@@ -62,4 +63,16 @@ func main() {
 	}
 	_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"status": "listening", "addr": controller.Addr()})
 	<-ctx.Done()
+}
+
+func envInt(key string, fallback int) int {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
 }

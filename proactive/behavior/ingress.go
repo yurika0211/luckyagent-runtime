@@ -62,6 +62,7 @@ func (n *Ingress) grant(w http.ResponseWriter, r *http.Request) {
 		Source   string `json:"source"`
 		DeviceID string `json:"device_id"`
 		Confirm  bool   `json:"confirm"`
+		Revoke   bool   `json:"revoke"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -73,6 +74,19 @@ func (n *Ingress) grant(w http.ResponseWriter, r *http.Request) {
 	}
 	if kind != SourceOwnFocus {
 		writeJSON(w, map[string]any{"generation": 0, "authorized": false, "reason": "unavailable"})
+		return
+	}
+	if body.Revoke {
+		if !body.Confirm {
+			writeJSON(w, map[string]any{"generation": 0, "authorized": false, "reason": "confirm is required"})
+			return
+		}
+		generation, err := n.Collector.RevokeDevice(r.Context(), n.ScopeID, kind, body.DeviceID, time.Now().UTC())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]any{"generation": generation, "authorized": false, "revoked": true})
 		return
 	}
 	if !body.Confirm {

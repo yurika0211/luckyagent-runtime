@@ -42,6 +42,10 @@ func TestIngressFocusBecomesProposalWithoutManualSeal(t *testing.T) {
 	if !bytes.Contains(bare, []byte("unauthorized")) && !bytes.Contains(bare, []byte("Unauthorized")) {
 		t.Fatalf("missing token was accepted: %s", bare)
 	}
+	unconfirmed := postJSON(t, base+"/behavior/grant", "test-token", `{"source":"own_focus","device_id":"desktop"}`)
+	if bytes.Contains(unconfirmed, []byte(`"authorized":true`)) || bytes.Contains(unconfirmed, []byte(`"authorized": true`)) {
+		t.Fatalf("grant without confirm was created: %s", unconfirmed)
+	}
 	grantBody := postJSON(t, base+"/behavior/grant", "test-token", `{"source":"own_focus","device_id":"desktop","confirm":true}`)
 	var grant struct {
 		Generation uint64 `json:"generation"`
