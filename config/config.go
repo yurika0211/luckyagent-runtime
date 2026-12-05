@@ -105,6 +105,10 @@ type Config struct {
 	// Proactive 配置
 	Proactive ProactiveConfig `json:"proactive,omitempty"`
 
+	// Behavior is the proactive collection pipeline. It is separate from the
+	// estimator controller. A save and reload must keep every field below.
+	Behavior BehaviorConfig `json:"behavior,omitempty"`
+
 	// Tool runtime configuration.
 	Tools ToolsConfig `json:"tools,omitempty"`
 
@@ -537,6 +541,30 @@ type AutonomyRecoveryConfig struct {
 	RetryMaxSeconds     int   `json:"retry_max_seconds,omitempty"`
 	MaxSlices           int   `json:"max_slices,omitempty"`
 	MaxTotalSeconds     int   `json:"max_total_seconds,omitempty"`
+}
+
+// BehaviorConfig is the collection pipeline. Pointer fields stay nil when the
+// JSON omits them, so a reload does not turn "unset" into zero.
+type BehaviorConfig struct {
+	Enabled                  bool   `json:"enabled,omitempty"`
+	BatchSize                *int   `json:"batch_size,omitempty"`
+	EventTTLSeconds          *int64 `json:"event_ttl_seconds,omitempty"`
+	IntentValidSeconds       *int64 `json:"intent_valid_seconds,omitempty"`
+	TaskValiditySeconds      *int64 `json:"task_validity_seconds,omitempty"`
+	DailyTokenLimit          *int   `json:"daily_token_limit,omitempty"`
+	BackgroundMaxConcurrency *int   `json:"background_max_concurrency,omitempty"`
+	ScopeID                  string `json:"scope_id,omitempty"`
+	UploadEnabled            bool   `json:"upload_enabled,omitempty"`
+	// MaxOutputTokens is the reply cap reserved with the prompt estimate.
+	// Empty refuses a model call. It is not filled from the chat max_tokens.
+	MaxOutputTokens *int   `json:"max_output_tokens,omitempty"`
+	Model           string `json:"model,omitempty"`
+	// ListenAddr is the loopback behavior ingress. Empty means 127.0.0.1:8766.
+	// The stored upload row remains the authority after start.
+	ListenAddr string `json:"listen_addr,omitempty"`
+	// Token is the bearer the desktop sends. It is not the model API key.
+	// Empty refuses every ingress request.
+	Token string `json:"token,omitempty"`
 }
 
 // ProactiveConfig controls the proactive state estimator and gate. It is
@@ -1140,6 +1168,7 @@ func DefaultConfig() *Config {
 				"prefer_lightweight_tasks",
 			},
 		},
+		Behavior: BehaviorConfig{Enabled: false},
 		Tools: ToolsConfig{
 			Filesystem: FilesystemToolConfig{AllowedWriteRoots: []string{}},
 			ComputerUse: ComputerUseToolConfig{
@@ -2007,6 +2036,11 @@ func cloneConfig(in *Config) *Config {
 	}
 	cp := *in
 	cp.MCP = in.MCP.Clone()
+	if in.Behavior.MaxOutputTokens != nil {
+		n := *in.Behavior.MaxOutputTokens
+		cp.Behavior.MaxOutputTokens = &n
+	}
+
 	if in.Extra != nil {
 		cp.Extra = make(map[string]string, len(in.Extra))
 		for k, v := range in.Extra {
