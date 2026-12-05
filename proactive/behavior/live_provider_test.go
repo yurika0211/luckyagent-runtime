@@ -47,11 +47,14 @@ func TestLiveProviderReceivesSanitizedContext(t *testing.T) {
 	controller, err := NewController(store, Settings{
 		Enabled: true, BatchSize: &size, EventTTL: &ttl, IntentValid: &valid,
 		TaskValidity: &task, DailyTokenLimit: &tokens, BackgroundMaxConcurrency: &conc,
-	}, model, model.Context, true, "user-1")
+	}, model, model.Context, "user-1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	controller.now = func() time.Time { return now }
+	if err := store.SetUpload(ctx, "user-1", true, utc(now)); err != nil {
+		t.Fatal(err)
+	}
 	if err := controller.RunOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -65,9 +68,11 @@ func TestLiveProviderReceivesSanitizedContext(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("live snapshot: ok=%v err=%v raw=%s", ok, err, model.LastRaw)
 	}
-	proposal, ok, err := store.OpportunityAt(ctx, "user-1", latest.Seq, latest.Intents[0], now)
+	var proposalID string
+	err = store.db.QueryRow(`SELECT proposal_id FROM behavior_proposals WHERE scope_id = 'user-1'`).Scan(&proposalID)
+	ok = err == nil && proposalID != ""
 	t.Logf("model=%s event_id=focus-live-1 batch_id=%s seq=%d snapshot_id=%s proposal_ok=%v proposal_id=%s",
-		modelName, latest.SourceBatchID, latest.Seq, latest.SnapshotID, ok, proposal.ProposalID)
+		modelName, latest.SourceBatchID, latest.Seq, latest.SnapshotID, ok, proposalID)
 	t.Logf("model_input=%s", model.LastInput)
 	t.Logf("model_output=%s", model.LastRaw)
 	if err != nil {

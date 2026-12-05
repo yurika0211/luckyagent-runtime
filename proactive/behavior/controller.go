@@ -4,12 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/yurika0211/luckyagent-runtime/provider"
+
+	"database/sql"
+	"errors"
 )
 
 // ContextLine is one recent session line the model may see. The caller
@@ -32,7 +37,6 @@ type Controller struct {
 	settings Settings
 	model    Model
 	context  ContextSource
-	upload   bool
 	scopeID  string
 	now      func() time.Time
 
@@ -40,10 +44,28 @@ type Controller struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	running bool
+	lastErr error
+
+	ingress *Ingress
+	addr    string
+	listen  net.Listener
+}
+
+func (c *Controller) note(err error) {
+	c.mu.Lock()
+	c.lastErr = err
+	c.mu.Unlock()
+}
+
+// LastError is the most recent publish error from RunOnce. Tests use it.
+func (c *Controller) LastError() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastErr
 }
 
 // NewController requires a store, a model, and settings that pass Validate.
-func NewController(store *Store, settings Settings, model Model, source ContextSource, upload bool, scopeID string) (*Controller, error) {
+func NewController(store *Store, settings Settings, model Model, source ContextSource, scopeID string) (*Controller, error) {
 	if store == nil {
 		return nil, fmt.Errorf("behavior: controller store is required")
 	}
@@ -62,12 +84,32 @@ func NewController(store *Store, settings Settings, model Model, source ContextS
 	}
 	return &Controller{
 		store: store, settings: settings, model: model, context: source,
-		upload: upload, scopeID: scopeID, now: func() time.Time { return time.Now().UTC() },
+		scopeID: scopeID, now: func() time.Time { return time.Now().UTC() },
 	}, nil
 }
 
+// SetIngress attaches the authenticated event entry. Start listens on addr.
+// An empty attachment leaves the loop running with no HTTP entry.
+func (c *Controller) SetIngress(ingress *Ingress, addr string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ingress = ingress
+	c.addr = strings.TrimSpace(addr)
+}
+
+// Addr is the address the ingress actually bound. Empty means it is not listening.
+func (c *Controller) Addr() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.listen == nil {
+		return ""
+	}
+	return c.listen.Addr().String()
+}
+
 // Start launches one loop. A second Start while the loop is running returns
-// an error. Stop and Close cancel it.
+// an error. Stop and Close cancel it. When an ingress is attached, Start
+// also listens until Stop.
 func (c *Controller) Start(parent context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -78,6 +120,23 @@ func (c *Controller) Start(parent context.Context) error {
 	c.cancel = cancel
 	c.done = make(chan struct{})
 	c.running = true
+	if c.ingress != nil && c.addr != "" {
+		ln, err := net.Listen("tcp", c.addr)
+		if err != nil {
+			c.running = false
+			cancel()
+			return err
+		}
+		c.listen = ln
+		go func() {
+			server := &http.Server{Handler: c.ingress}
+			go func() { _ = server.Serve(ln) }()
+			<-ctx.Done()
+			shutdown, stop := context.WithTimeout(context.Background(), 2*time.Second)
+			defer stop()
+			_ = server.Shutdown(shutdown)
+		}()
+	}
 	go c.loop(ctx)
 	return nil
 }
@@ -129,6 +188,12 @@ func (c *Controller) RunOnce(ctx context.Context) error {
 	if _, err := c.store.Seal(ctx, c.scopeID, n, now); err != nil && !isNotEnough(err) {
 		return err
 	}
+	if _, err := c.store.RecoverStaleProcessing(ctx, c.scopeID, now.Add(-2*time.Minute)); err != nil {
+		return err
+	}
+	if err := c.consumeDecided(ctx, now); err != nil {
+		return err
+	}
 	batches, err := c.store.SealedBatches(ctx, c.scopeID)
 	if err != nil {
 		return err
@@ -136,23 +201,148 @@ func (c *Controller) RunOnce(ctx context.Context) error {
 	if len(batches) == 0 {
 		return nil
 	}
+	upload, err := c.store.UploadEnabled(ctx, c.scopeID)
+	if err != nil {
+		return err
+	}
+	limit := 0
+	if c.settings.DailyTokenLimit != nil {
+		limit = *c.settings.DailyTokenLimit
+	}
 	for _, batch := range batches {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		recovered, err := c.store.RecoverProcessing(ctx, batch.BatchID, now.Add(-2*time.Minute))
+		if !upload {
+			c.note(ErrUploadDisabled{})
+			return nil
+		}
+		allowed, err := c.store.TryConsumeBudget(ctx, c.scopeID, 1, limit, now)
 		if err != nil {
 			return err
 		}
-		_ = recovered
-		grant := Grant{UploadEnabled: c.upload, Now: c.now}
-		if _, err := c.store.Publish(ctx, grant, c.model, batch, now); err != nil {
+		if !allowed {
+			c.note(fmt.Errorf("behavior: daily token budget is exhausted"))
+			return nil
+		}
+		grant := Grant{UploadEnabled: upload, Now: c.now, Current: func(scope string) (uint64, bool, error) {
+			return c.store.deviceGrant(ctx, scope, batch.Source, deviceKey(batch.DeviceID))
+		}}
+		published, err := c.store.Publish(ctx, grant, c.model, batch, now)
+		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			c.note(err)
+			continue
+		}
+		if published {
+			if err := c.consumeDecided(ctx, now); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
+}
+
+func (c *Controller) consumeDecided(ctx context.Context, now time.Time) error {
+	snaps, err := c.store.UnconsumedSnapshots(ctx, c.scopeID)
+	if err != nil {
+		return err
+	}
+	for _, snap := range snaps {
+		if !snap.ValidUntil.After(now) {
+			_ = c.store.MarkSnapshotConsumed(ctx, snap.SnapshotID)
+			continue
+		}
+		latest, ok, err := c.store.LatestSnapshot(ctx, c.scopeID, now)
+		if err != nil {
+			return err
+		}
+		if !ok || latest.SnapshotID != snap.SnapshotID {
+			_ = c.store.MarkSnapshotConsumed(ctx, snap.SnapshotID)
+			continue
+		}
+		_, authorized, err := c.store.deviceGrant(ctx, snap.ScopeID, snap.Source, deviceKey(snap.DeviceID))
+		if err != nil {
+			return err
+		}
+		if !authorized {
+			continue
+		}
+		for _, intent := range snap.Intents {
+			if _, _, err := c.store.OpportunityAt(ctx, snap.ScopeID, snap.Seq, intent, now); err != nil {
+				return err
+			}
+		}
+		if err := c.store.MarkSnapshotConsumed(ctx, snap.SnapshotID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UnconsumedSnapshots lists decided snapshots that have not been turned into
+// a proposal yet. A crash between publish and consume leaves them here.
+func (s *Store) UnconsumedSnapshots(ctx context.Context, scopeID string) ([]IntentSnapshot, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT snapshot_id FROM intent_snapshots
+		WHERE scope_id = ? AND consumed = 0
+		ORDER BY seq`, scopeID)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	_ = rows.Close()
+	var out []IntentSnapshot
+	for _, id := range ids {
+		snap, ok, err := s.snapshotByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, snap)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) snapshotByID(ctx context.Context, snapshotID string) (IntentSnapshot, bool, error) {
+	var snap IntentSnapshot
+	var body string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT snapshot_id, seq, source_batch_id, scope_id, body, observed_until,
+			valid_until, authorization_scope, grant_generation, source, device_id
+		FROM intent_snapshots WHERE snapshot_id = ?`, snapshotID).Scan(
+		&snap.SnapshotID, &snap.Seq, &snap.SourceBatchID, &snap.ScopeID, &body,
+		scanTime(&snap.ObservedUntil), scanTime(&snap.ValidUntil),
+		&snap.AuthorizationScope, &snap.GrantGeneration, &snap.Source, &snap.DeviceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return IntentSnapshot{}, false, nil
+	}
+	if err != nil {
+		return IntentSnapshot{}, false, err
+	}
+	snap.Intents, err = decodeIntents(body)
+	if err != nil {
+		return IntentSnapshot{}, false, err
+	}
+	return snap, true, nil
+}
+
+// MarkSnapshotConsumed records that the snapshot was considered for a proposal.
+func (s *Store) MarkSnapshotConsumed(ctx context.Context, snapshotID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE intent_snapshots SET consumed = 1 WHERE snapshot_id = ?`, snapshotID)
+	return err
 }
 
 func isNotEnough(err error) bool {

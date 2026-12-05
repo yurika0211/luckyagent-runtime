@@ -22,6 +22,9 @@ func TestPublishSnapshotOpportunityKeepsAcceptanceCriteria(t *testing.T) {
 	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 1, true, false, utc(now)); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.SetUpload(ctx, "user-1", true, utc(now)); err != nil {
+		t.Fatal(err)
+	}
 	model := &scriptedModel{next: []IntentSnapshot{{
 		SnapshotID: "snap-chain", ObservedUntil: now, ValidUntil: now.Add(time.Hour),
 		Intents: []Intent{{
@@ -68,6 +71,9 @@ func TestExpiredHeadDoesNotFallBackToAnOlderIntent(t *testing.T) {
 	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 1, true, false, utc(now)); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.SetUpload(ctx, "user-1", true, utc(now)); err != nil {
+		t.Fatal(err)
+	}
 	grant := Grant{UploadEnabled: true, Now: func() time.Time { return now }}
 	oldSnap := freshSnap("old", now)
 	oldSnap.ValidUntil = now.Add(2 * time.Hour)
@@ -100,6 +106,9 @@ func TestRevokeDuringModelCallDoesNotPublish(t *testing.T) {
 	now := time.Date(2026, 12, 5, 13, 0, 0, 0, time.UTC)
 	batch := sealN(t, store, "user-1", 1, 1, now)
 	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 1, true, false, utc(now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetUpload(ctx, "user-1", true, utc(now)); err != nil {
 		t.Fatal(err)
 	}
 	entered := make(chan struct{})
@@ -143,6 +152,9 @@ func TestSnapshotAlreadyExpiredAfterModelReturns(t *testing.T) {
 	now := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
 	batch := sealN(t, store, "user-1", 1, 1, now)
 	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 1, true, false, utc(now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetUpload(ctx, "user-1", true, utc(now)); err != nil {
 		t.Fatal(err)
 	}
 	clock := now
@@ -227,7 +239,8 @@ func TestConcurrentRecordAndRevokeLeaveNoStaleOpenEvent(t *testing.T) {
 		for i := 0; i < 40; i++ {
 			inserted, err := collector.Record(ctx, Observation{
 				EventID: "race-" + itoa(uint64(i)), DeviceID: "", Source: SourceOwnFocus,
-				AppID: "lucky-agent", ScopeID: "user-1", Summary: "focus", ObservedAt: now,
+				AppID: "lucky-agent", ScopeID: "user-1", Summary: "focus",
+				GrantGeneration: 1, ObservedAt: now,
 			}, now)
 			if err != nil {
 				t.Errorf("record: %v", err)
@@ -272,7 +285,7 @@ func TestDevicesDoNotShareAGrantGeneration(t *testing.T) {
 	}
 	inserted, err := collector.Record(ctx, Observation{
 		EventID: "phone", DeviceID: "phone", Source: SourceOwnFocus,
-		ScopeID: "user-1", Summary: "focus", ObservedAt: now,
+		ScopeID: "user-1", Summary: "focus", GrantGeneration: 4, ObservedAt: now,
 	}, now)
 	if err != nil || !inserted {
 		t.Fatalf("phone record: inserted=%v err=%v", inserted, err)
@@ -289,7 +302,7 @@ func TestDevicesDoNotShareAGrantGeneration(t *testing.T) {
 	}
 	desk, err := collector.Record(ctx, Observation{
 		EventID: "desk", DeviceID: "", Source: SourceOwnFocus,
-		ScopeID: "user-1", Summary: "focus", ObservedAt: now,
+		ScopeID: "user-1", Summary: "focus", GrantGeneration: 1, ObservedAt: now,
 	}, now)
 	if err != nil || !desk {
 		t.Fatalf("desktop grant was revoked with the phone: inserted=%v err=%v", desk, err)
@@ -308,6 +321,7 @@ func TestProposalDedupSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	headForProposal(t, store, "user-1", 1)
 	if _, ok, err := store.Opportunity(ctx, "user-1", 1, intent); err != nil || !ok {
 		t.Fatal(err)
 	}
@@ -319,7 +333,7 @@ func TestProposalDedupSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	again, ok, err := reopened.Opportunity(ctx, "user-1", 2, intent)
+	again, ok, err := reopened.Opportunity(ctx, "user-1", 1, intent)
 	if err != nil || !ok || !again.MergeIntoExisting {
 		t.Fatalf("restart created another proposal: %+v err=%v", again, err)
 	}
@@ -350,7 +364,7 @@ func TestDesktopFocusPayloadReachesProposal(t *testing.T) {
 	}
 	inserted, err := collector.Record(ctx, Observation{
 		EventID: "desktop-focus-1", Source: SourceOwnFocus, AppID: payload.AppID,
-		ScopeID: "user-1", Summary: payload.Summary, ObservedAt: now,
+		ScopeID: "user-1", Summary: payload.Summary, GrantGeneration: 1, ObservedAt: now,
 	}, now)
 	if err != nil || !inserted {
 		t.Fatalf("desktop payload: inserted=%v err=%v", inserted, err)
@@ -381,13 +395,16 @@ func TestHTTPModelCrossesStoreBoundary(t *testing.T) {
 	}
 	inserted, err := collector.Record(ctx, Observation{
 		EventID: "focus-1", DeviceID: "", Source: SourceOwnFocus, AppID: "lucky-agent",
-		ScopeID: "user-1", Summary: "LuckyAgent window focused", ObservedAt: now,
+		ScopeID: "user-1", Summary: "LuckyAgent window focused", GrantGeneration: 1, ObservedAt: now,
 	}, now)
 	if err != nil || !inserted {
 		t.Fatalf("record: inserted=%v err=%v", inserted, err)
 	}
 	batch, err := store.Seal(ctx, "user-1", 1, now)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetUpload(ctx, "user-1", true, utc(now)); err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

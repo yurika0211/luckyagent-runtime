@@ -47,6 +47,24 @@ func TestUnauthorizedSourceWritesNothing(t *testing.T) {
 	}
 }
 
+func TestZeroGenerationIsNotFilledFromTheStoredGrant(t *testing.T) {
+	store := openTestStore(t)
+	c := newCollector(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 8, 30, 0, 0, time.UTC)
+	generation, err := c.Authorize(ctx, "user-1", SourceOwnFocus, now)
+	if err != nil || generation == 0 {
+		t.Fatal(err)
+	}
+	inserted, err := c.Record(ctx, Observation{
+		EventID: "missing-gen", DeviceID: "", Source: SourceOwnFocus,
+		ScopeID: "user-1", Summary: "focused", GrantGeneration: 0, ObservedAt: now,
+	}, now)
+	if err != nil || inserted {
+		t.Fatalf("zero generation was stored: inserted=%v err=%v", inserted, err)
+	}
+}
+
 func TestPauseWritesNothing(t *testing.T) {
 	store := openTestStore(t)
 	c := newCollector(t, store)
@@ -78,7 +96,7 @@ func TestRevokeRejectsNewEventsAndDropsUnconsumed(t *testing.T) {
 	}
 	if inserted, err := c.Record(ctx, Observation{
 		EventID: "open", DeviceID: "", Source: SourceOwnFocus,
-		ScopeID: "user-1", Summary: "focused", ObservedAt: now,
+		ScopeID: "user-1", Summary: "focused", GrantGeneration: generation, ObservedAt: now,
 	}, now); err != nil || !inserted {
 		t.Fatalf("authorized write: inserted=%v err=%v", inserted, err)
 	}
@@ -134,7 +152,7 @@ func TestGrantSurvivesRestart(t *testing.T) {
 	}
 	inserted, err := again.Record(ctx, Observation{
 		EventID: "after-restart", DeviceID: "", Source: SourceOwnFocus,
-		ScopeID: "user-1", Summary: "focused", ObservedAt: now,
+		ScopeID: "user-1", Summary: "focused", GrantGeneration: generation, ObservedAt: now,
 	}, now)
 	if err != nil || !inserted {
 		t.Fatalf("restart record: inserted=%v err=%v", inserted, err)

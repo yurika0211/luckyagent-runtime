@@ -10,12 +10,13 @@ import (
 
 	"github.com/yurika0211/luckyagent-runtime/config"
 	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
+	"github.com/yurika0211/luckyagent-runtime/provider"
 )
 
 func TestBehaviorPipelineRejectsMissingFields(t *testing.T) {
 	home := t.TempDir()
-	writeBehaviorConfig(t, home, `{"behavior":{"enabled":true,"batch_size":4}}`)
-	_, _, err := StartBehaviorPipeline(home, config.ProactiveConfig{})
+	size := 4
+	_, _, _, err := StartBehaviorPipeline(home, config.ProactiveConfig{}, config.BehaviorConfig{Enabled: true, BatchSize: &size, ScopeID: "user-1"}, fakeChat{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "event_ttl") {
 		t.Fatalf("missing field error = %v", err)
 	}
@@ -27,7 +28,7 @@ func TestBehaviorPipelineRejectsMissingFields(t *testing.T) {
 func TestBehaviorPipelineRejectsBothControllers(t *testing.T) {
 	home := t.TempDir()
 	writeBehaviorConfig(t, home, completeBehaviorJSON())
-	_, _, err := StartBehaviorPipeline(home, config.ProactiveConfig{Enabled: true})
+	_, _, _, err := StartBehaviorPipeline(home, config.ProactiveConfig{Enabled: true}, enabledBehaviorConfig(), fakeChat{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "both enabled") {
 		t.Fatalf("mutual exclusion error = %v", err)
 	}
@@ -36,8 +37,8 @@ func TestBehaviorPipelineRejectsBothControllers(t *testing.T) {
 func TestDisabledBehaviorLeavesOnlyTheLegacyController(t *testing.T) {
 	home := t.TempDir()
 	writeBehaviorConfig(t, home, `{"proactive":{"enabled":true}}`)
-	store, collector, err := StartBehaviorPipeline(home, config.ProactiveConfig{Enabled: true})
-	if err != nil || store != nil || collector != nil {
+	store, collector, controller, err := StartBehaviorPipeline(home, config.ProactiveConfig{Enabled: true}, config.BehaviorConfig{}, fakeChat{}, nil)
+	if err != nil || store != nil || collector != nil || controller != nil {
 		t.Fatalf("disabled behavior started: store=%v collector=%v err=%v", store, collector, err)
 	}
 }
@@ -45,7 +46,10 @@ func TestDisabledBehaviorLeavesOnlyTheLegacyController(t *testing.T) {
 func TestEnabledBehaviorRecordsThroughTheStartupCollector(t *testing.T) {
 	home := t.TempDir()
 	writeBehaviorConfig(t, home, completeBehaviorJSON())
-	store, collector, err := StartBehaviorPipeline(home, config.ProactiveConfig{})
+	store, collector, controller, err := StartBehaviorPipeline(home, config.ProactiveConfig{}, enabledBehaviorConfig(), fakeChat{}, nil)
+	if err != nil || controller == nil || collector == nil {
+		t.Fatalf("startup: controller=%v collector=%v err=%v", controller, collector, err)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,14 +64,14 @@ func TestEnabledBehaviorRecordsThroughTheStartupCollector(t *testing.T) {
 	}
 	inserted, err := collector.Record(ctx, behavior.Observation{
 		EventID: "boot", Source: behavior.SourceOwnFocus, AppID: "lucky-agent",
-		ScopeID: "user-1", Summary: "window focused", ObservedAt: now,
+		ScopeID: "user-1", Summary: "window focused", GrantGeneration: 1, ObservedAt: now,
 	}, now)
 	if err != nil || !inserted {
 		t.Fatalf("startup collector record: inserted=%v err=%v", inserted, err)
 	}
 	sensitive, err := collector.Record(ctx, behavior.Observation{
 		EventID: "vault", Source: behavior.SourceOwnFocus, AppID: "KeePassXC",
-		ScopeID: "user-1", Summary: "editing", ObservedAt: now,
+		ScopeID: "user-1", Summary: "editing", GrantGeneration: 1, ObservedAt: now,
 	}, now)
 	if err != nil || sensitive {
 		t.Fatalf("startup filter skipped sensitive app: inserted=%v err=%v", sensitive, err)
@@ -80,6 +84,27 @@ func writeBehaviorConfig(t *testing.T, home, body string) {
 		t.Fatal(err)
 	}
 }
+
+func enabledBehaviorConfig() config.BehaviorConfig {
+	size, tokens, conc := 4, 1000, 1
+	ttl, valid, task := int64(3600), int64(3600), int64(86400)
+	return config.BehaviorConfig{
+		Enabled: true, BatchSize: &size, EventTTLSeconds: &ttl, IntentValidSeconds: &valid,
+		TaskValiditySeconds: &task, DailyTokenLimit: &tokens, BackgroundMaxConcurrency: &conc,
+		ScopeID: "user-1", UploadEnabled: false,
+	}
+}
+
+type fakeChat struct{}
+
+func (fakeChat) Name() string { return "fake" }
+func (fakeChat) Chat(context.Context, []provider.Message) (*provider.Response, error) {
+	return &provider.Response{Content: "{}"}, nil
+}
+func (fakeChat) ChatStream(context.Context, []provider.Message) (<-chan provider.StreamChunk, error) {
+	return nil, nil
+}
+func (fakeChat) Validate() error { return nil }
 
 func completeBehaviorJSON() string {
 	return `{

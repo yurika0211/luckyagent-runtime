@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // SetGrant writes the only stored authorization for one scope, source, and
@@ -106,6 +107,81 @@ func (s *Store) deviceGrant(ctx context.Context, scopeID, source, deviceID strin
 	return generation, authorized == 1 && paused == 0, nil
 }
 
+// SetUpload writes the only stored upload authorization for a scope. A restart
+// reads this row. A bool captured when a controller starts is not authority.
+func (s *Store) SetUpload(ctx context.Context, scopeID string, enabled bool, now string) error {
+	scopeID = strings.TrimSpace(scopeID)
+	if scopeID == "" {
+		return fmt.Errorf("behavior: upload scope is required")
+	}
+	flag := 0
+	if enabled {
+		flag = 1
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO behavior_upload (scope_id, enabled, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(scope_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`,
+		scopeID, flag, now)
+	return err
+}
+
+// UploadEnabled reports the stored upload authorization. A missing row is off.
+func (s *Store) UploadEnabled(ctx context.Context, scopeID string) (bool, error) {
+	var enabled int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT enabled FROM behavior_upload WHERE scope_id = ?`, scopeID).Scan(&enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return enabled == 1, nil
+}
+
+// TryConsumeBudget adds tokens to the scope's current day when the sum stays
+// within limit. It returns false when the call would pass the limit, and it
+// does not record those tokens. The day key is UTC.
+func (s *Store) TryConsumeBudget(ctx context.Context, scopeID string, tokens, limit int, now time.Time) (bool, error) {
+	if tokens <= 0 {
+		return true, nil
+	}
+	if limit <= 0 {
+		return false, nil
+	}
+	day := now.UTC().Format("2006-01-02")
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	var used int
+	err = tx.QueryRowContext(ctx, `
+		SELECT tokens FROM behavior_budget WHERE scope_id = ? AND day = ?`, scopeID, day).Scan(&used)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if used+tokens > limit {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO behavior_budget (scope_id, day, tokens) VALUES (?, ?, ?)
+		ON CONFLICT(scope_id, day) DO UPDATE SET tokens = tokens + excluded.tokens`,
+		scopeID, day, tokens); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	committed = true
+	return true, nil
+}
+
 // BumpGrant raises the stored generation by one and applies authorized/paused
 // in the same transaction. The returned generation is the new stored value.
 func (s *Store) BumpGrant(ctx context.Context, scopeID, source string, authorized, paused bool, now string) (uint64, error) {
@@ -113,6 +189,7 @@ func (s *Store) BumpGrant(ctx context.Context, scopeID, source string, authorize
 }
 
 func (s *Store) bumpDeviceGrant(ctx context.Context, tx *sql.Tx, scopeID, source, deviceID string, authorized, paused bool, now string) (uint64, error) {
+	deviceID = deviceKey(deviceID)
 	own := tx == nil
 	committed := false
 	if own {

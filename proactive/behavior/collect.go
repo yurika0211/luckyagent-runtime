@@ -83,9 +83,16 @@ func NewCollector(store *Store, filter *Filter, probe Probe, ttl time.Duration) 
 	return &Collector{store: store, filter: filter, probe: probe, ttl: ttl}, nil
 }
 
-// Authorize turns one source on and returns the new stored generation.
+// Authorize turns one source on for the local device and returns the new
+// stored generation.
 func (c *Collector) Authorize(ctx context.Context, scopeID string, kind SourceKind, now time.Time) (uint64, error) {
-	return c.store.bumpDeviceGrant(ctx, nil, scopeID, string(kind), deviceKey(""), true, false, utc(now))
+	return c.AuthorizeDevice(ctx, scopeID, kind, "", now)
+}
+
+// AuthorizeDevice turns one source on for one device. An empty device is the
+// local device. The returned generation belongs to that device only.
+func (c *Collector) AuthorizeDevice(ctx context.Context, scopeID string, kind SourceKind, deviceID string, now time.Time) (uint64, error) {
+	return c.store.bumpDeviceGrant(ctx, nil, scopeID, string(kind), deviceID, true, false, utc(now))
 }
 
 // Pause stops writes for the source and keeps its generation.
@@ -106,7 +113,6 @@ func (c *Collector) Revoke(ctx context.Context, scopeID string, kind SourceKind,
 
 // RevokeDevice is Revoke for one device id.
 func (c *Collector) RevokeDevice(ctx context.Context, scopeID string, kind SourceKind, deviceID string, now time.Time) (uint64, error) {
-	deviceID = deviceKey(deviceID)
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -119,7 +125,7 @@ func (c *Collector) RevokeDevice(ctx context.Context, scopeID string, kind Sourc
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM behavior_events
 		WHERE scope_id = ? AND source = ? AND device_id = ? AND batch_id IS NULL AND grant_generation < ?`,
-		scopeID, string(kind), deviceID, next); err != nil {
+		scopeID, string(kind), deviceKey(deviceID), next); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {

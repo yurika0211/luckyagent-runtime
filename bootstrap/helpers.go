@@ -25,6 +25,7 @@ import (
 	"github.com/yurika0211/luckyagent-runtime/provider"
 	"github.com/yurika0211/luckyagent-runtime/rag"
 	"github.com/yurika0211/luckyagent-runtime/resilience"
+	"github.com/yurika0211/luckyagent-runtime/session"
 	"github.com/yurika0211/luckyagent-runtime/soul"
 	"github.com/yurika0211/luckyagent-runtime/tool"
 	"github.com/yurika0211/luckyagent-tools/autonomy"
@@ -426,27 +427,27 @@ func ProactiveStorePath(homeDir, configured string) string {
 // controller is also enabled. The two stores stay separate files: a behavior
 // transaction and an estimator transaction have no shared commit, and merging
 // the files would not create one.
-func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig) (*behavior.Store, *behavior.Collector, error) {
-	raw, err := behaviorSettingsRaw(homeDir)
-	if err != nil {
-		return nil, nil, err
-	}
-	settings, err := behavior.SettingsFromJSON(raw)
-	if err != nil {
-		return nil, nil, fmt.Errorf("behavior settings: %w", err)
-	}
+func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig, behaviorCfg config.BehaviorConfig, chat provider.Provider, sessions *session.Manager) (*behavior.Store, *behavior.Collector, *behavior.Controller, error) {
+	settings := behaviorSettings(behaviorCfg)
 	if !settings.Enabled {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	if err := settings.Validate(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if legacy.Enabled {
-		return nil, nil, fmt.Errorf("behavior: legacy proactive controller and behavior pipeline are both enabled")
+		return nil, nil, nil, fmt.Errorf("behavior: legacy proactive controller and behavior pipeline are both enabled")
+	}
+	if chat == nil {
+		return nil, nil, nil, fmt.Errorf("behavior: provider is required when the pipeline is enabled")
+	}
+	scopeID := strings.TrimSpace(behaviorCfg.ScopeID)
+	if scopeID == "" {
+		return nil, nil, nil, fmt.Errorf("behavior: scope_id is required when the pipeline is enabled")
 	}
 	store, err := behavior.Open(filepath.Join(homeDir, "runtime", "behavior.db"))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	collector, err := behavior.NewCollector(store, &behavior.Filter{
 		SensitiveApps: map[string]bool{
@@ -456,9 +457,94 @@ func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig) (*beha
 	}, nil, *settings.EventTTL)
 	if err != nil {
 		_ = store.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return store, collector, nil
+	model := &behavior.ProviderModel{
+		Provider: chat, Store: store, IntentValid: *settings.IntentValid,
+		Context: sessionContext{sessions: sessions},
+	}
+	controller, err := behavior.NewController(store, settings, model, model.Context, scopeID)
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, nil, err
+	}
+	// The upload row is the authority. The config value only seeds a missing
+	// row so a later revoke can turn it off without rebuilding the controller.
+	seeded, err := store.UploadEnabled(context.Background(), scopeID)
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, nil, err
+	}
+	if !seeded && behaviorCfg.UploadEnabled {
+		if err := store.SetUpload(context.Background(), scopeID, true, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			_ = store.Close()
+			return nil, nil, nil, err
+		}
+	}
+	addr := strings.TrimSpace(behaviorCfg.ListenAddr)
+	if addr == "" {
+		addr = "127.0.0.1:8766"
+	}
+	if os.Getenv("LUCKYAGENT_BEHAVIOR_TEST") == "1" {
+		addr = "127.0.0.1:0"
+	}
+	controller.SetIngress(&behavior.Ingress{Collector: collector, Store: store, ScopeID: scopeID}, addr)
+	return store, collector, controller, nil
+}
+
+func behaviorSettings(cfg config.BehaviorConfig) behavior.Settings {
+	settings := behavior.Settings{
+		Enabled: cfg.Enabled, BatchSize: cfg.BatchSize, DailyTokenLimit: cfg.DailyTokenLimit,
+		BackgroundMaxConcurrency: cfg.BackgroundMaxConcurrency,
+	}
+	if cfg.EventTTLSeconds != nil {
+		ttl := time.Duration(*cfg.EventTTLSeconds) * time.Second
+		settings.EventTTL = &ttl
+	}
+	if cfg.IntentValidSeconds != nil {
+		valid := time.Duration(*cfg.IntentValidSeconds) * time.Second
+		settings.IntentValid = &valid
+	}
+	if cfg.TaskValiditySeconds != nil {
+		task := time.Duration(*cfg.TaskValiditySeconds) * time.Second
+		settings.TaskValidity = &task
+	}
+	return settings
+}
+
+type sessionContext struct{ sessions *session.Manager }
+
+func (s sessionContext) Recent(_ context.Context, _ string, limit int) ([]behavior.ContextLine, error) {
+	if s.sessions == nil || limit <= 0 {
+		return nil, nil
+	}
+	infos := s.sessions.ListInfo()
+	if len(infos) == 0 {
+		return nil, nil
+	}
+	latest := infos[0]
+	for _, info := range infos[1:] {
+		if info.UpdatedAt.After(latest.UpdatedAt) {
+			latest = info
+		}
+	}
+	sess, ok := s.sessions.Get(latest.ID)
+	if !ok || sess == nil {
+		return nil, nil
+	}
+	messages := sess.GetMessages(limit)
+	var lines []behavior.ContextLine
+	for _, message := range messages {
+		text := strings.TrimSpace(message.Content)
+		if text == "" {
+			continue
+		}
+		lines = append(lines, behavior.ContextLine{Role: message.Role, Text: text})
+	}
+	if len(lines) > limit {
+		lines = lines[len(lines)-limit:]
+	}
+	return lines, nil
 }
 
 func behaviorSettingsRaw(homeDir string) (json.RawMessage, error) {

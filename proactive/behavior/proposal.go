@@ -37,7 +37,8 @@ func (s *Store) Opportunity(ctx context.Context, scopeID string, seq uint64, int
 }
 
 // OpportunityAt is Opportunity at a caller clock. A zero now uses the wall clock.
-// An expired snapshot for that seq creates no proposal.
+// The snapshot must exist, be the current head, still be valid, and still
+// have an authorized device grant. A missing or stale snapshot writes nothing.
 func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, intent Intent, now time.Time) (ResearchProposal, bool, error) {
 	if s == nil || s.db == nil {
 		return ResearchProposal{}, false, errors.New("behavior: store is required")
@@ -45,15 +46,30 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	var snapshotID, source, deviceID string
 	var validUntil time.Time
 	err := s.db.QueryRowContext(ctx, `
-		SELECT valid_until FROM intent_snapshots
-		WHERE scope_id = ? AND seq = ?
-		ORDER BY valid_until DESC LIMIT 1`, scopeID, seq).Scan(scanTime(&validUntil))
-	if err == nil && !validUntil.After(now) {
+		SELECT s.snapshot_id, s.valid_until, s.source, s.device_id
+		FROM intent_snapshot_head AS h
+		JOIN intent_snapshots AS s ON s.snapshot_id = h.snapshot_id
+		WHERE h.scope_id = ? AND h.seq = ?`, scopeID, seq).Scan(&snapshotID, scanTime(&validUntil), &source, &deviceID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !validUntil.After(now)) {
 		return ResearchProposal{}, false, nil
 	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err != nil {
+		return ResearchProposal{}, false, err
+	}
+	var headID string
+	err = s.db.QueryRowContext(ctx, `
+		SELECT snapshot_id FROM intent_snapshot_head WHERE scope_id = ?`, scopeID).Scan(&headID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && headID != snapshotID) {
+		return ResearchProposal{}, false, nil
+	}
+	if err != nil {
+		return ResearchProposal{}, false, err
+	}
+	_, authorized, err := s.deviceGrant(ctx, scopeID, source, deviceKey(deviceID))
+	if err != nil || !authorized {
 		return ResearchProposal{}, false, err
 	}
 	if intent.Unknown || strings.TrimSpace(intent.Question) == "" || len(intent.Acceptance()) == 0 {

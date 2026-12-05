@@ -42,6 +42,8 @@ type IntentSnapshot struct {
 	ValidUntil         time.Time
 	AuthorizationScope string
 	GrantGeneration    uint64
+	Source             string
+	DeviceID           string
 }
 
 // Model identifies one sealed batch. Tests pass a fake. An unknown result
@@ -121,7 +123,7 @@ func (s *Store) Publish(ctx context.Context, grant Grant, model Model, batch Beh
 	if batch.GrantGeneration != before.generation {
 		return false, ErrGrantRevoked{Batch: batch.GrantGeneration, Current: before.generation}
 	}
-	if !before.upload || !grant.UploadEnabled {
+	if !before.upload {
 		return false, ErrUploadDisabled{}
 	}
 	if grant.BudgetAllow != nil {
@@ -131,6 +133,10 @@ func (s *Store) Publish(ctx context.Context, grant Grant, model Model, batch Beh
 	}
 	claimed, err := s.claimProcessing(ctx, batch.BatchID)
 	if err != nil || !claimed {
+		return false, err
+	}
+	attempt, err := s.ClaimAttempt(ctx, batch.BatchID)
+	if err != nil {
 		return false, err
 	}
 	result, err := model.Recognize(ctx, batch)
@@ -164,6 +170,8 @@ func (s *Store) Publish(ctx context.Context, grant Grant, model Model, batch Beh
 	result.SourceBatchID = batch.BatchID
 	result.ScopeID = batch.ScopeID
 	result.GrantGeneration = batch.GrantGeneration
+	result.Source = batch.Source
+	result.DeviceID = batch.DeviceID
 	if strings.TrimSpace(result.SnapshotID) == "" {
 		release()
 		return false, fmt.Errorf("behavior: snapshot_id is required")
@@ -174,7 +182,7 @@ func (s *Store) Publish(ctx context.Context, grant Grant, model Model, batch Beh
 			BatchExpired, batch.BatchID, BatchProcessing)
 		return false, fmt.Errorf("behavior: snapshot is already expired")
 	}
-	published, err = s.casPublish(ctx, result, batch, after)
+	published, err = s.casPublish(ctx, result, batch, after, attempt)
 	if err != nil {
 		var revoked ErrGrantRevoked
 		var upload ErrUploadDisabled
@@ -196,12 +204,17 @@ func (s *Store) authorizationNow(ctx context.Context, grant Grant, scopeID strin
 	if grant.Now != nil {
 		now = grant.Now().UTC()
 	}
+	if live, err := s.UploadEnabled(ctx, scopeID); err != nil {
+		return authNow{}, err
+	} else {
+		grant.UploadEnabled = live
+	}
 	if grant.Current != nil {
-		generation, upload, err := grant.Current(scopeID)
+		generation, _, err := grant.Current(scopeID)
 		if err != nil {
 			return authNow{}, err
 		}
-		return authNow{generation: generation, upload: upload, now: now}, nil
+		return authNow{generation: generation, upload: grant.UploadEnabled, now: now}, nil
 	}
 	generation, authorized, err := s.GrantGeneration(ctx, scopeID, "")
 	if err != nil {
@@ -218,9 +231,9 @@ func (s *Store) authorizationNow(ctx context.Context, grant Grant, scopeID strin
 // both send it to the model.
 func (s *Store) claimProcessing(ctx context.Context, batchID string) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE behavior_batches SET state = ?
+		UPDATE behavior_batches SET state = ?, claimed_at = ?, attempt = attempt + 1
 		WHERE batch_id = ? AND state = ?`,
-		BatchProcessing, batchID, BatchSealed)
+		BatchProcessing, utc(time.Now().UTC()), batchID, BatchSealed)
 	if err != nil {
 		return false, err
 	}
@@ -228,7 +241,7 @@ func (s *Store) claimProcessing(ctx context.Context, batchID string) (bool, erro
 	return n == 1, err
 }
 
-func (s *Store) casPublish(ctx context.Context, snap IntentSnapshot, batch BehaviorBatch, after authNow) (bool, error) {
+func (s *Store) casPublish(ctx context.Context, snap IntentSnapshot, batch BehaviorBatch, after authNow, attempt int) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -236,13 +249,17 @@ func (s *Store) casPublish(ctx context.Context, snap IntentSnapshot, batch Behav
 	defer func() { _ = tx.Rollback() }()
 
 	var stored BehaviorBatch
+	var storedAttempt int
 	err = tx.QueryRowContext(ctx, `
-		SELECT batch_id, seq, scope_id, device_id, source, state, grant_generation
+		SELECT batch_id, seq, scope_id, device_id, source, state, grant_generation, attempt
 		FROM behavior_batches WHERE batch_id = ?`, batch.BatchID).Scan(
 		&stored.BatchID, &stored.Seq, &stored.ScopeID, &stored.DeviceID, &stored.Source,
-		&stored.State, &stored.GrantGeneration)
+		&stored.State, &stored.GrantGeneration, &storedAttempt)
 	if err != nil {
 		return false, err
+	}
+	if storedAttempt != attempt {
+		return false, fmt.Errorf("behavior: batch %s claim %d was recovered", batch.BatchID, attempt)
 	}
 	if stored.State != BatchProcessing || stored.ScopeID != batch.ScopeID || stored.Seq != batch.Seq ||
 		stored.DeviceID != batch.DeviceID || stored.Source != batch.Source ||
@@ -327,11 +344,12 @@ func insertSnapshot(ctx context.Context, tx *sql.Tx, snap IntentSnapshot, curren
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO intent_snapshots (
 			snapshot_id, seq, source_batch_id, scope_id, body, observed_until,
-			valid_until, authorization_scope, grant_generation, current
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			valid_until, authorization_scope, grant_generation, current, source, device_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(snapshot_id) DO NOTHING`,
 		snap.SnapshotID, snap.Seq, snap.SourceBatchID, snap.ScopeID, body,
-		utc(snap.ObservedUntil), utc(snap.ValidUntil), snap.AuthorizationScope, snap.GrantGeneration, flag)
+		utc(snap.ObservedUntil), utc(snap.ValidUntil), snap.AuthorizationScope, snap.GrantGeneration, flag,
+		snap.Source, snap.DeviceID)
 	return err
 }
 

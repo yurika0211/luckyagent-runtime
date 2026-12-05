@@ -61,14 +61,19 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
-	for _, column := range []string{"device_id", "source"} {
+	for _, column := range []struct{ name, decl string }{
+		{"device_id", "TEXT NOT NULL DEFAULT ''"},
+		{"source", "TEXT NOT NULL DEFAULT ''"},
+		{"claimed_at", "TEXT NOT NULL DEFAULT ''"},
+		{"attempt", "INTEGER NOT NULL DEFAULT 0"},
+	} {
 		var present int
 		if err := s.db.QueryRow(`
-			SELECT COUNT(*) FROM pragma_table_info('behavior_batches') WHERE name = ?`, column).Scan(&present); err != nil {
+			SELECT COUNT(*) FROM pragma_table_info('behavior_batches') WHERE name = ?`, column.name).Scan(&present); err != nil {
 			return err
 		}
 		if present == 0 {
-			stmt := fmt.Sprintf(`ALTER TABLE behavior_batches ADD COLUMN %s TEXT NOT NULL DEFAULT ''`, column)
+			stmt := fmt.Sprintf(`ALTER TABLE behavior_batches ADD COLUMN %s %s`, column.name, column.decl)
 			if _, err := s.db.Exec(stmt); err != nil {
 				return err
 			}
@@ -92,6 +97,23 @@ func (s *Store) migrate() error {
 	if validUntil == 0 {
 		if _, err := s.db.Exec(`ALTER TABLE intent_snapshot_head ADD COLUMN valid_until TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
+		}
+	}
+	for _, column := range []struct{ name, decl string }{
+		{"source", "TEXT NOT NULL DEFAULT ''"},
+		{"device_id", "TEXT NOT NULL DEFAULT ''"},
+		{"consumed", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		var present int
+		if err := s.db.QueryRow(`
+			SELECT COUNT(*) FROM pragma_table_info('intent_snapshots') WHERE name = ?`, column.name).Scan(&present); err != nil {
+			return err
+		}
+		if present == 0 {
+			stmt := fmt.Sprintf(`ALTER TABLE intent_snapshots ADD COLUMN %s %s`, column.name, column.decl)
+			if _, err := s.db.Exec(stmt); err != nil {
+				return err
+			}
 		}
 	}
 	var deviceCol int
@@ -155,6 +177,8 @@ func (s *Store) init() error {
 			state TEXT NOT NULL,
 			grant_generation INTEGER NOT NULL DEFAULT 0,
 			sealed_at TEXT NOT NULL,
+			claimed_at TEXT NOT NULL DEFAULT '',
+			attempt INTEGER NOT NULL DEFAULT 0,
 			UNIQUE (scope_id, seq)
 		);
 		CREATE TABLE IF NOT EXISTS intent_snapshots (
@@ -167,13 +191,27 @@ func (s *Store) init() error {
 			valid_until TEXT NOT NULL,
 			authorization_scope TEXT NOT NULL,
 			grant_generation INTEGER NOT NULL,
-			current INTEGER NOT NULL
+			current INTEGER NOT NULL,
+			source TEXT NOT NULL DEFAULT '',
+			device_id TEXT NOT NULL DEFAULT '',
+			consumed INTEGER NOT NULL DEFAULT 0
 		);
 		CREATE TABLE IF NOT EXISTS intent_snapshot_head (
 			scope_id TEXT PRIMARY KEY,
 			seq INTEGER NOT NULL,
 			snapshot_id TEXT NOT NULL,
 			valid_until TEXT NOT NULL DEFAULT ''
+		);
+		CREATE TABLE IF NOT EXISTS behavior_upload (
+			scope_id TEXT PRIMARY KEY,
+			enabled INTEGER NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS behavior_budget (
+			scope_id TEXT NOT NULL,
+			day TEXT NOT NULL,
+			tokens INTEGER NOT NULL,
+			PRIMARY KEY (scope_id, day)
 		);
 		CREATE TABLE IF NOT EXISTS behavior_grants (
 			scope_id TEXT NOT NULL,
@@ -264,7 +302,7 @@ func (s *Store) InsertAuthorized(ctx context.Context, event BehaviorEvent) (bool
 	err = tx.QueryRowContext(ctx, `
 		SELECT generation, authorized, paused FROM behavior_grants
 		WHERE scope_id = ? AND source = ? AND device_id = ?`,
-		event.ScopeID, event.Source, strings.TrimSpace(event.DeviceID)).Scan(&generation, &authorized, &paused)
+		event.ScopeID, event.Source, deviceKey(event.DeviceID)).Scan(&generation, &authorized, &paused)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && (authorized != 1 || paused != 0)) {
 		return false, nil
 	}
@@ -273,11 +311,11 @@ func (s *Store) InsertAuthorized(ctx context.Context, event BehaviorEvent) (bool
 	}
 	// A delayed observation carries the generation it was collected under.
 	// Re-authorization must not relabel that row as the new generation.
-	// An observation with no generation is collected now and takes the stored one.
-	if event.GrantGeneration != 0 && event.GrantGeneration != generation {
+	// A missing generation is not the current generation. The caller has to
+	// send the generation the runtime already stored.
+	if event.GrantGeneration == 0 || event.GrantGeneration != generation {
 		return false, nil
 	}
-	event.GrantGeneration = generation
 	inserted, err := insertEvent(ctx, tx, event)
 	if err != nil || !inserted {
 		return inserted, err
@@ -451,19 +489,63 @@ func (s *Store) ExpireBatch(ctx context.Context, batchID string) error {
 	return nil
 }
 
-// RecoverProcessing moves a processing batch back to sealed when its claim is
-// older than the deadline. A fresh claim is left in processing. The caller
-// passes the deadline; this store does not invent a timeout.
-func (s *Store) RecoverProcessing(ctx context.Context, batchID string, claimedBefore time.Time) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE behavior_batches SET state = ?
-		WHERE batch_id = ? AND state = ? AND sealed_at <= ?`,
-		BatchSealed, batchID, BatchProcessing, utc(claimedBefore))
+// RecoverStaleProcessing returns every processing batch whose claim is older
+// than claimedBefore to sealed and bumps nothing else. A batch claimed after
+// that time stays processing, so a live model call is not restarted. The
+// returned attempt is the claim generation that must not publish later.
+func (s *Store) RecoverStaleProcessing(ctx context.Context, scopeID string, claimedBefore time.Time) ([]BehaviorBatch, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT batch_id, attempt FROM behavior_batches
+		WHERE scope_id = ? AND state = ? AND claimed_at <> '' AND claimed_at <= ?`,
+		scopeID, BatchProcessing, utc(claimedBefore))
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	n, err := res.RowsAffected()
-	return n == 1, err
+	type stale struct {
+		id      string
+		attempt int
+	}
+	var found []stale
+	for rows.Next() {
+		var item stale
+		if err := rows.Scan(&item.id, &item.attempt); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		found = append(found, item)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	var out []BehaviorBatch
+	for _, item := range found {
+		res, err := s.db.ExecContext(ctx, `
+			UPDATE behavior_batches SET state = ?
+			WHERE batch_id = ? AND state = ? AND attempt = ?`,
+			BatchSealed, item.id, BatchProcessing, item.attempt)
+		if err != nil {
+			return nil, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n == 1 {
+			out = append(out, BehaviorBatch{BatchID: item.id})
+		}
+	}
+	return out, nil
+}
+
+// ClaimAttempt is the execution generation recorded when the batch moved to
+// processing. Publish refuses a result whose attempt no longer matches.
+func (s *Store) ClaimAttempt(ctx context.Context, batchID string) (int, error) {
+	var attempt int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT attempt FROM behavior_batches WHERE batch_id = ?`, batchID).Scan(&attempt)
+	return attempt, err
 }
 
 // OpenCount is the number of unexpired events in scope that are not in a batch.

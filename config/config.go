@@ -556,6 +556,9 @@ type BehaviorConfig struct {
 	ScopeID                  string `json:"scope_id,omitempty"`
 	UploadEnabled            bool   `json:"upload_enabled,omitempty"`
 	Model                    string `json:"model,omitempty"`
+	// ListenAddr is the loopback behavior ingress. Empty means 127.0.0.1:8766.
+	// The stored upload row remains the authority after start.
+	ListenAddr string `json:"listen_addr,omitempty"`
 }
 
 // ProactiveConfig controls the proactive state estimator and gate. It is

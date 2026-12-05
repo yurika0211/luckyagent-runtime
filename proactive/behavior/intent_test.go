@@ -77,6 +77,9 @@ func TestOlderSeqDoesNotReplaceThePublishedSnapshot(t *testing.T) {
 	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 1, true, false, now.Format(time.RFC3339)); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.SetUpload(ctx, "user-1", true, now.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
 	grant := Grant{UploadEnabled: true, Now: func() time.Time { return now }}
 	model := &scriptedModel{next: []IntentSnapshot{freshSnap("snap-2", now), freshSnap("snap-1", now)}}
 
@@ -100,6 +103,9 @@ func TestRepeatingABatchPublishesOnce(t *testing.T) {
 	now := time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)
 	batch := sealN(t, store, "user-1", 1, 1, now)
 	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 1, true, false, now.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetUpload(ctx, "user-1", true, now.Format(time.RFC3339)); err != nil {
 		t.Fatal(err)
 	}
 	grant := Grant{UploadEnabled: true, Now: func() time.Time { return now }}
@@ -147,6 +153,9 @@ func TestIdleLoopCallsTheModelOncePerSealedBatch(t *testing.T) {
 		sealed = append(sealed, sealN(t, store, "user-1", 1, 1, now.Add(time.Duration(i)*time.Second)))
 	}
 	if err := store.SetDeviceGrant(ctx, "user-1", "own_focus", "local", 1, true, false, now.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetUpload(ctx, "user-1", true, now.Format(time.RFC3339)); err != nil {
 		t.Fatal(err)
 	}
 	model := &scriptedModel{next: []IntentSnapshot{freshSnap("a", now), freshSnap("b", now)}}
