@@ -22,6 +22,7 @@ const (
 type ActionPolicy struct {
 	Enabled        bool
 	DryRun         bool
+	Controller     string
 	MaxActions     int
 	Cooldown       time.Duration
 	WorkspaceDir   string
@@ -62,6 +63,19 @@ func defaultAllowedActions() map[string]bool {
 }
 
 func (e ActionExecutor) Execute(ctx context.Context, decision Decision) ([]ActionExecution, error) {
+	if e.Policy.Controller == ControllerBehaviorIntent {
+		return []ActionExecution{{
+			ID:        "legacy-noop",
+			Status:    ActionStatusSkipped,
+			Reason:    LegacyNoopReason,
+			CreatedAt: time.Now(),
+			Metadata:  map[string]string{"controller": ControllerBehaviorIntent},
+		}}, nil
+	}
+	return e.executeLegacy(ctx, decision)
+}
+
+func (e ActionExecutor) executeLegacy(ctx context.Context, decision Decision) ([]ActionExecution, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
