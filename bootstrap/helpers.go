@@ -422,6 +422,9 @@ func InitProactiveRuntimeService(homeDir string, cfg config.ProactiveConfig, sto
 	if store == nil || !cfg.Enabled || cfg.ActionIntervalSecs <= 0 {
 		return nil
 	}
+	if !cfg.ControllerModeAllowsLegacyLoop() {
+		return nil
+	}
 	workspaceDir, _ := os.Getwd()
 	dryRun := true
 	if cfg.DryRun != nil {
@@ -445,6 +448,7 @@ func InitProactiveRuntimeService(homeDir string, cfg config.ProactiveConfig, sto
 	executor := proactive.NewActionExecutor(proactive.ActionPolicy{
 		Enabled:        cfg.Enabled,
 		DryRun:         dryRun,
+		Controller:     cfg.ControllerMode(),
 		MaxActions:     cfg.MaxActions,
 		Cooldown:       time.Duration(cfg.ActionCooldownSecs) * time.Second,
 		WorkspaceDir:   workspaceDir,
