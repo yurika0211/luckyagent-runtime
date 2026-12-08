@@ -63,9 +63,25 @@ func (n *Ingress) grant(w http.ResponseWriter, r *http.Request) {
 		DeviceID string `json:"device_id"`
 		Confirm  bool   `json:"confirm"`
 		Revoke   bool   `json:"revoke"`
+		Pause    bool   `json:"pause"`
+		Resume   bool   `json:"resume"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	actions := 0
+	if body.Revoke {
+		actions++
+	}
+	if body.Pause {
+		actions++
+	}
+	if body.Resume {
+		actions++
+	}
+	if actions > 1 {
+		http.Error(w, "conflicting grant actions", http.StatusBadRequest)
 		return
 	}
 	kind := SourceKind(strings.TrimSpace(body.Source))
@@ -74,6 +90,32 @@ func (n *Ingress) grant(w http.ResponseWriter, r *http.Request) {
 	}
 	if kind != SourceOwnFocus {
 		writeJSON(w, map[string]any{"generation": 0, "authorized": false, "reason": "unavailable"})
+		return
+	}
+	if body.Pause {
+		generation, ok, err := n.Collector.PauseDevice(r.Context(), n.ScopeID, kind, body.DeviceID, time.Now().UTC())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !ok {
+			writeJSON(w, map[string]any{"generation": generation, "authorized": false, "paused": false, "reason": "not authorized"})
+			return
+		}
+		writeJSON(w, map[string]any{"generation": generation, "authorized": false, "paused": true})
+		return
+	}
+	if body.Resume {
+		generation, ok, err := n.Collector.ResumeDevice(r.Context(), n.ScopeID, kind, body.DeviceID, time.Now().UTC())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !ok {
+			writeJSON(w, map[string]any{"generation": generation, "authorized": false, "paused": false, "reason": "not authorized"})
+			return
+		}
+		writeJSON(w, map[string]any{"generation": generation, "authorized": true, "paused": false})
 		return
 	}
 	if body.Revoke {
@@ -98,7 +140,7 @@ func (n *Ingress) grant(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]any{"generation": generation, "authorized": true})
+	writeJSON(w, map[string]any{"generation": generation, "authorized": true, "paused": false})
 }
 
 func (n *Ingress) grantStatus(w http.ResponseWriter, r *http.Request) {
@@ -135,6 +177,7 @@ func (n *Ingress) event(w http.ResponseWriter, r *http.Request) {
 		DeviceID        string `json:"device_id"`
 		Source          string `json:"source"`
 		AppID           string `json:"app_id"`
+		Window          string `json:"window"`
 		Summary         string `json:"summary"`
 		GrantGeneration uint64 `json:"grant_generation"`
 	}
@@ -148,7 +191,7 @@ func (n *Ingress) event(w http.ResponseWriter, r *http.Request) {
 	}
 	inserted, err := n.Collector.Record(r.Context(), Observation{
 		EventID: body.EventID, DeviceID: body.DeviceID, Source: SourceKind(body.Source),
-		AppID: body.AppID, Summary: body.Summary, ScopeID: n.ScopeID,
+		AppID: body.AppID, Window: body.Window, Summary: body.Summary, ScopeID: n.ScopeID,
 		GrantGeneration: body.GrantGeneration, ObservedAt: time.Now().UTC(),
 	}, time.Now().UTC())
 	var dropped DropError
@@ -165,7 +208,7 @@ func (n *Ingress) event(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var rows int
-	qerr := n.Store.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM behavior_events WHERE event_id = ?`, body.EventID).Scan(&rows)
+	qerr := n.Store.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM behavior_events WHERE scope_id = ? AND event_id = ?`, n.ScopeID, body.EventID).Scan(&rows)
 	if qerr == nil && rows == 1 {
 		writeJSON(w, map[string]any{"accepted": true, "inserted": false, "duplicate": true})
 		return

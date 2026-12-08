@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yurika0211/luckyagent-runtime/proactive"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 )
 
@@ -263,7 +264,7 @@ func TestSameIntentKeepsOneProposalAndADifferentIntentAddsAnother(t *testing.T) 
 	if err := controller.RunOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if controller.LastOutcome() != OutcomeUnauthorized {
+	if controller.LastOutcome() != "skipped_unauthorized" {
 		t.Fatalf("superseded grant outcome = %s", controller.LastOutcome())
 	}
 	var grantReason string
@@ -273,7 +274,7 @@ func TestSameIntentKeepsOneProposalAndADifferentIntentAddsAnother(t *testing.T) 
 		WHERE snapshot_id = (SELECT snapshot_id FROM intent_snapshot_head)`).Scan(&grantReason, &grantConsumed); err != nil {
 		t.Fatal(err)
 	}
-	if grantReason != OutcomeUnauthorized || grantConsumed != 0 {
+	if grantReason != "skipped_unauthorized" || grantConsumed != 0 {
 		t.Fatalf("superseded head consume result = %s consumed=%d", grantReason, grantConsumed)
 	}
 	var evidenceBefore string
@@ -657,4 +658,50 @@ type rejectingModel struct{}
 
 func (rejectingModel) Recognize(context.Context, BehaviorBatch) (IntentSnapshot, error) {
 	return IntentSnapshot{}, ErrModelRejected{Reason: "not an intent"}
+}
+
+func TestControllerNoopsWhenModeIsLegacyDryRun(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC)
+	collector := newCollector(t, store)
+	gen, err := collector.Authorize(ctx, "user-1", SourceOwnFocus, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := collector.Record(ctx, Observation{
+		EventID: "legacy-guard-1", Source: SourceOwnFocus, AppID: "lucky-agent",
+		ScopeID: "user-1", Summary: "LuckyAgent window focused", GrantGeneration: gen, ObservedAt: now,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	llm := &recordingProvider{content: `{"project":"p","goal":"g","question":"q","confidence":0.9,"evidence":["LuckyAgent window focused"],"acceptance_criteria":["done"]}`}
+	model := &ProviderModel{Provider: llm, Store: store, IntentValid: time.Hour, ObservedUntil: now}
+	size, tokens, conc := 1, 1000, 1
+	ttl, valid, task := time.Hour, time.Hour, time.Hour
+	controller, err := NewController(store, Settings{
+		Enabled: true, BatchSize: &size, EventTTL: &ttl, IntentValid: &valid,
+		TaskValidity: &task, DailyTokenLimit: &tokens, BackgroundMaxConcurrency: &conc,
+	}, model, nil, "user-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller.now = func() time.Time { return now }
+	controller.SetMode(proactive.Mode{Controller: proactive.ControllerLegacyDryRun})
+	if err := store.SetUpload(ctx, "user-1", true, utc(now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if controller.LastOutcome() != "legacy_controller_active" {
+		t.Fatalf("outcome = %q, want legacy_controller_active", controller.LastOutcome())
+	}
+	if llm.calls != 0 {
+		t.Fatalf("legacy mode called model %d times", llm.calls)
+	}
+	open, err := store.OpenCount(ctx, "user-1", now)
+	if err != nil || open != 1 {
+		t.Fatalf("legacy mode sealed event: open=%d err=%v", open, err)
+	}
 }

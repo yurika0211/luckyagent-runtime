@@ -51,6 +51,7 @@ type Observation struct {
 	DeviceID        string
 	Source          SourceKind
 	AppID           string
+	Window          string
 	Summary         string
 	ScopeID         string
 	ObservedAt      time.Time
@@ -95,13 +96,40 @@ func (c *Collector) AuthorizeDevice(ctx context.Context, scopeID string, kind So
 	return c.store.bumpDeviceGrant(ctx, nil, scopeID, string(kind), deviceID, true, false, utc(now))
 }
 
-// Pause stops writes for the source and keeps its generation.
+// Pause stops writes for the source on the local device and keeps its generation.
 func (c *Collector) Pause(ctx context.Context, scopeID string, kind SourceKind, now time.Time) error {
-	generation, _, err := c.store.deviceGrant(ctx, scopeID, string(kind), deviceKey(""))
+	_, ok, err := c.PauseDevice(ctx, scopeID, kind, "", now)
 	if err != nil {
 		return err
 	}
-	return c.store.SetDeviceGrant(ctx, scopeID, string(kind), deviceKey(""), generation, true, true, utc(now))
+	if !ok {
+		return fmt.Errorf("behavior: cannot pause unauthorized grant for %s/%s", scopeID, kind)
+	}
+	return nil
+}
+
+// PauseDevice stops writes for one device grant and keeps its generation.
+// Returns ok=false when the device grant is missing or revoked.
+func (c *Collector) PauseDevice(ctx context.Context, scopeID string, kind SourceKind, deviceID string, now time.Time) (uint64, bool, error) {
+	return c.store.SetGrantPaused(ctx, scopeID, string(kind), deviceID, true, utc(now))
+}
+
+// Resume re-enables writes for a paused local device grant without changing its generation.
+func (c *Collector) Resume(ctx context.Context, scopeID string, kind SourceKind, now time.Time) error {
+	_, ok, err := c.ResumeDevice(ctx, scopeID, kind, "", now)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("behavior: cannot resume unauthorized grant for %s/%s", scopeID, kind)
+	}
+	return nil
+}
+
+// ResumeDevice re-enables writes for a paused device grant without changing its generation.
+// Returns ok=false when the device grant is missing or revoked.
+func (c *Collector) ResumeDevice(ctx context.Context, scopeID string, kind SourceKind, deviceID string, now time.Time) (uint64, bool, error) {
+	return c.store.SetGrantPaused(ctx, scopeID, string(kind), deviceID, false, utc(now))
 }
 
 // Revoke stops the source on one device, raises that device's generation, and
@@ -146,7 +174,7 @@ func (c *Collector) Record(ctx context.Context, obs Observation, now time.Time) 
 	}
 	event := BehaviorEvent{
 		EventID: obs.EventID, DeviceID: deviceKey(obs.DeviceID), Source: string(obs.Source),
-		AppID: obs.AppID, ScopeID: obs.ScopeID, Summary: obs.Summary,
+		AppID: obs.AppID, Window: obs.Window, ScopeID: obs.ScopeID, Summary: obs.Summary,
 		GrantGeneration: obs.GrantGeneration,
 		ObservedAt:      obs.ObservedAt, ReceivedAt: now, ExpiresAt: now.Add(c.ttl),
 	}

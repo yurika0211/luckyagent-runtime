@@ -45,7 +45,7 @@ func TestPublishSnapshotOpportunityKeepsAcceptanceCriteria(t *testing.T) {
 		latest.Intents[0].AcceptanceCriteria[0] != "proposal lists the criterion" {
 		t.Fatalf("acceptance lost after sqlite: %+v", latest.Intents)
 	}
-	proposal, ok, err := store.Opportunity(ctx, "user-1", latest.Seq, latest.Intents[0])
+	proposal, ok, err := store.OpportunityAt(ctx, "user-1", latest.Seq, latest.Intents[0], now)
 	if err != nil || !ok || proposal.MergeIntoExisting {
 		t.Fatalf("opportunity: %+v ok=%v err=%v", proposal, ok, err)
 	}
@@ -441,7 +441,7 @@ func TestHTTPModelCrossesStoreBoundary(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatal(err)
 	}
-	proposal, ok, err := store.Opportunity(ctx, "user-1", latest.Seq, latest.Intents[0])
+	proposal, ok, err := store.OpportunityAt(ctx, "user-1", latest.Seq, latest.Intents[0], now)
 	if err != nil || !ok || proposal.Question != "which window was focused" {
 		t.Fatalf("proposal after http model: %+v ok=%v err=%v", proposal, ok, err)
 	}

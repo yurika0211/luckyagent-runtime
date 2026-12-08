@@ -109,6 +109,58 @@ func (s *Store) DeviceGrantState(ctx context.Context, scopeID, source, deviceID 
 	return generation, authorized == 1 && paused == 0, paused == 1, nil
 }
 
+// SetGrantPaused updates the paused flag for an existing authorized device
+// grant without changing its generation. A missing or revoked grant is left
+// untouched and reports ok=false.
+func (s *Store) SetGrantPaused(ctx context.Context, scopeID, source, deviceID string, paused bool, now string) (uint64, bool, error) {
+	scopeID = strings.TrimSpace(scopeID)
+	source = strings.TrimSpace(source)
+	if scopeID == "" || source == "" {
+		return 0, false, fmt.Errorf("behavior: grant scope and source are required")
+	}
+	device := deviceKey(deviceID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	var generation uint64
+	var authorized int
+	err = tx.QueryRowContext(ctx, `
+		SELECT generation, authorized FROM behavior_grants
+		WHERE scope_id = ? AND source = ? AND device_id = ?`,
+		scopeID, source, device).Scan(&generation, &authorized)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if authorized != 1 {
+		return generation, false, nil
+	}
+	pause := 0
+	if paused {
+		pause = 1
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE behavior_grants SET paused = ?, updated_at = ?
+		WHERE scope_id = ? AND source = ? AND device_id = ? AND generation = ? AND authorized = 1`,
+		pause, now, scopeID, source, device, generation); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	committed = true
+	return generation, true, nil
+}
+
 func (s *Store) deviceGrant(ctx context.Context, scopeID, source, deviceID string) (uint64, bool, error) {
 	var generation uint64
 	var authorized, paused int

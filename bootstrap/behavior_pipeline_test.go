@@ -16,7 +16,7 @@ import (
 func TestBehaviorPipelineRejectsMissingFields(t *testing.T) {
 	home := t.TempDir()
 	size := 4
-	_, _, _, err := StartBehaviorPipeline(home, config.ProactiveConfig{}, config.BehaviorConfig{Enabled: true, BatchSize: &size, ScopeID: "user-1"}, fakeChat{}, nil)
+	_, _, _, err := StartBehaviorPipeline(home, config.ProactiveConfig{Controller: config.ProactiveControllerBehaviorIntent}, config.BehaviorConfig{Enabled: true, BatchSize: &size, ScopeID: "user-1"}, fakeChat{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "event_ttl") {
 		t.Fatalf("missing field error = %v", err)
 	}
@@ -29,8 +29,16 @@ func TestBehaviorPipelineRejectsBothControllers(t *testing.T) {
 	home := t.TempDir()
 	writeBehaviorConfig(t, home, completeBehaviorJSON())
 	_, _, _, err := StartBehaviorPipeline(home, config.ProactiveConfig{Enabled: true}, enabledBehaviorConfig(), fakeChat{}, nil)
-	if err == nil || !strings.Contains(err.Error(), "both enabled") {
+	if err == nil || !strings.Contains(err.Error(), "both") {
 		t.Fatalf("mutual exclusion error = %v", err)
+	}
+}
+
+func TestBehaviorPipelineRequiresBehaviorIntentController(t *testing.T) {
+	home := t.TempDir()
+	_, _, _, err := StartBehaviorPipeline(home, config.ProactiveConfig{}, enabledBehaviorConfig(), fakeChat{}, nil)
+	if err == nil || !strings.Contains(err.Error(), config.ProactiveControllerBehaviorIntent) {
+		t.Fatalf("legacy controller with behavior enabled error = %v", err)
 	}
 }
 
@@ -46,12 +54,9 @@ func TestDisabledBehaviorLeavesOnlyTheLegacyController(t *testing.T) {
 func TestEnabledBehaviorRecordsThroughTheStartupCollector(t *testing.T) {
 	home := t.TempDir()
 	writeBehaviorConfig(t, home, completeBehaviorJSON())
-	store, collector, controller, err := StartBehaviorPipeline(home, config.ProactiveConfig{}, enabledBehaviorConfig(), fakeChat{}, nil)
+	store, collector, controller, err := StartBehaviorPipeline(home, config.ProactiveConfig{Controller: config.ProactiveControllerBehaviorIntent}, enabledBehaviorConfig(), fakeChat{}, nil)
 	if err != nil || controller == nil || collector == nil {
 		t.Fatalf("startup: controller=%v collector=%v err=%v", controller, collector, err)
-	}
-	if err != nil {
-		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	if _, err := os.Stat(filepath.Join(home, "runtime", "proactive_state.db")); err == nil {
@@ -86,7 +91,8 @@ func TestRevokedUploadStaysOffAcrossStartup(t *testing.T) {
 	cfg := enabledBehaviorConfig()
 	cfg.UploadEnabled = true
 	cfg.MaxOutputTokens = intPtr(128)
-	store, _, controller, err := StartBehaviorPipeline(home, config.ProactiveConfig{}, cfg, fakeChat{}, nil)
+	proactiveCfg := config.ProactiveConfig{Controller: config.ProactiveControllerBehaviorIntent}
+	store, _, controller, err := StartBehaviorPipeline(home, proactiveCfg, cfg, fakeChat{}, nil)
 	if err != nil || controller == nil {
 		t.Fatalf("first start: %v", err)
 	}
@@ -95,7 +101,7 @@ func TestRevokedUploadStaysOffAcrossStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = store.Close()
-	store, _, controller, err = StartBehaviorPipeline(home, config.ProactiveConfig{}, cfg, fakeChat{}, nil)
+	store, _, controller, err = StartBehaviorPipeline(home, proactiveCfg, cfg, fakeChat{}, nil)
 	if err != nil || controller == nil {
 		t.Fatalf("restart: %v", err)
 	}

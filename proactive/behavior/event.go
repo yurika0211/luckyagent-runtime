@@ -18,11 +18,13 @@ const (
 
 // BehaviorEvent is one authorized, sanitized behavior. The summary is the
 // only text stored. Raw window text, secrets, and passwords are not fields.
+// Window is only inspected by Filter before persistence and is never written to SQLite.
 type BehaviorEvent struct {
 	EventID         string
 	DeviceID        string
 	Source          string
 	AppID           string
+	Window          string
 	GrantGeneration uint64
 	ScopeID         string
 	Summary         string

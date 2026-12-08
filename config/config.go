@@ -549,10 +549,14 @@ type BehaviorConfig struct {
 	Enabled                  bool   `json:"enabled,omitempty"`
 	BatchSize                *int   `json:"batch_size,omitempty"`
 	EventTTLSeconds          *int64 `json:"event_ttl_seconds,omitempty"`
+	SummaryWindow            *int   `json:"summary_window,omitempty"`
+	RecentContextWindow      *int   `json:"recent_context_window,omitempty"`
+	IntentCooldownSeconds    *int   `json:"intent_cooldown_seconds,omitempty"`
 	IntentValidSeconds       *int64 `json:"intent_valid_seconds,omitempty"`
 	TaskValiditySeconds      *int64 `json:"task_validity_seconds,omitempty"`
 	DailyTokenLimit          *int   `json:"daily_token_limit,omitempty"`
 	BackgroundMaxConcurrency *int   `json:"background_max_concurrency,omitempty"`
+	ForegroundReserve        *int   `json:"foreground_reserve,omitempty"`
 	ScopeID                  string `json:"scope_id,omitempty"`
 	UploadEnabled            bool   `json:"upload_enabled,omitempty"`
 	// MaxOutputTokens is the reply cap reserved with the prompt estimate.
@@ -583,6 +587,108 @@ type ProactiveConfig struct {
 	KernelLearning      *bool    `json:"kernel_learning_enabled,omitempty"`
 	KernelLearningRate  float64  `json:"kernel_learning_rate,omitempty"`
 	KernelMinSamples    int      `json:"kernel_min_samples,omitempty"`
+
+	// Controller selects exactly one proactive path.
+	// Empty means legacy_dry_run. behavior_intent is mutually exclusive.
+	Controller string `json:"controller,omitempty"`
+}
+
+const (
+	ProactiveControllerLegacyDryRun   = "legacy_dry_run"
+	ProactiveControllerBehaviorIntent = "behavior_intent"
+)
+
+// ControllerMode returns the explicit controller, or legacy_dry_run when unset.
+func (p ProactiveConfig) ControllerMode() string {
+	switch strings.TrimSpace(p.Controller) {
+	case "", ProactiveControllerLegacyDryRun:
+		return ProactiveControllerLegacyDryRun
+	case ProactiveControllerBehaviorIntent:
+		return ProactiveControllerBehaviorIntent
+	default:
+		return strings.TrimSpace(p.Controller)
+	}
+}
+
+// ControllerModeAllowsLegacyLoop is false when the behavior_intent controller
+// is selected. The legacy dry-run loop must not start beside it.
+func (p ProactiveConfig) ControllerModeAllowsLegacyLoop() bool {
+	return p.ControllerMode() == ProactiveControllerLegacyDryRun
+}
+
+// BehaviorIntentSelected reports whether the behavior_intent controller is selected.
+func (p ProactiveConfig) BehaviorIntentSelected() bool {
+	return p.ControllerMode() == ProactiveControllerBehaviorIntent
+}
+
+// ValidateProactive checks the proactive controller switch, mutual exclusion
+// between legacy dry-run and behavior pipeline, and required positive behavior
+// settings when behavior mode is enabled.
+func (c *Config) ValidateProactive() error {
+	if c == nil {
+		return nil
+	}
+	return ValidateProactiveEnablement(c.Proactive, c.Behavior)
+}
+
+// ValidateProactiveEnablement enforces the single-controller contract and
+// rejects missing or non-positive required behavior fields when the behavior
+// pipeline is active. Legacy dry-run configs without behavior fields remain valid.
+func ValidateProactiveEnablement(proactive ProactiveConfig, behavior BehaviorConfig) error {
+	mode := proactive.ControllerMode()
+	if mode != ProactiveControllerLegacyDryRun && mode != ProactiveControllerBehaviorIntent {
+		return fmt.Errorf("proactive.controller must be %s or %s", ProactiveControllerLegacyDryRun, ProactiveControllerBehaviorIntent)
+	}
+	if proactive.Enabled && behavior.Enabled {
+		return fmt.Errorf("proactive.enabled and behavior.enabled cannot both be enabled")
+	}
+	if mode == ProactiveControllerLegacyDryRun && behavior.Enabled {
+		return fmt.Errorf("behavior.enabled requires proactive.controller=%s (got %s)", ProactiveControllerBehaviorIntent, mode)
+	}
+	if mode == ProactiveControllerBehaviorIntent && proactive.Enabled {
+		return fmt.Errorf("proactive.enabled cannot be true when proactive.controller=%s", ProactiveControllerBehaviorIntent)
+	}
+	if mode == ProactiveControllerBehaviorIntent && !behavior.Enabled {
+		return fmt.Errorf("proactive.controller=%s requires behavior.enabled=true", ProactiveControllerBehaviorIntent)
+	}
+	if !behavior.Enabled && mode != ProactiveControllerBehaviorIntent {
+		return nil
+	}
+	var missing []string
+	if behavior.BatchSize == nil || *behavior.BatchSize <= 0 {
+		missing = append(missing, "behavior.batch_size")
+	}
+	if behavior.EventTTLSeconds == nil || *behavior.EventTTLSeconds <= 0 {
+		missing = append(missing, "behavior.event_ttl_seconds")
+	}
+	if behavior.IntentValidSeconds == nil || *behavior.IntentValidSeconds <= 0 {
+		missing = append(missing, "behavior.intent_valid_seconds")
+	}
+	if behavior.TaskValiditySeconds == nil || *behavior.TaskValiditySeconds <= 0 {
+		missing = append(missing, "behavior.task_validity_seconds")
+	}
+	if behavior.DailyTokenLimit == nil || *behavior.DailyTokenLimit <= 0 {
+		missing = append(missing, "behavior.daily_token_limit")
+	}
+	if behavior.BackgroundMaxConcurrency == nil || *behavior.BackgroundMaxConcurrency <= 0 {
+		missing = append(missing, "behavior.background_max_concurrency")
+	}
+	if behavior.SummaryWindow != nil && *behavior.SummaryWindow <= 0 {
+		missing = append(missing, "behavior.summary_window")
+	}
+	if behavior.RecentContextWindow != nil && *behavior.RecentContextWindow <= 0 {
+		missing = append(missing, "behavior.recent_context_window")
+	}
+	if behavior.IntentCooldownSeconds != nil && *behavior.IntentCooldownSeconds <= 0 {
+		missing = append(missing, "behavior.intent_cooldown_seconds")
+	}
+	if behavior.ForegroundReserve != nil && *behavior.ForegroundReserve <= 0 {
+		missing = append(missing, "behavior.foreground_reserve")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("behavior.enabled requires positive %s", strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 // MsgGatewayConfig 消息网关配置
@@ -1161,6 +1267,7 @@ func DefaultConfig() *Config {
 			KernelLearning:      boolPtr(true),
 			KernelLearningRate:  0.08,
 			KernelMinSamples:    2,
+			Controller:          ProactiveControllerLegacyDryRun,
 			AllowedActions: []string{
 				"preload_recent_project_context",
 				"warm_memory_context",
@@ -2036,9 +2143,21 @@ func cloneConfig(in *Config) *Config {
 	}
 	cp := *in
 	cp.MCP = in.MCP.Clone()
-	if in.Behavior.MaxOutputTokens != nil {
-		n := *in.Behavior.MaxOutputTokens
-		cp.Behavior.MaxOutputTokens = &n
+	cp.Behavior.BatchSize = cloneIntPtr(in.Behavior.BatchSize)
+	cp.Behavior.EventTTLSeconds = cloneInt64Ptr(in.Behavior.EventTTLSeconds)
+	cp.Behavior.SummaryWindow = cloneIntPtr(in.Behavior.SummaryWindow)
+	cp.Behavior.RecentContextWindow = cloneIntPtr(in.Behavior.RecentContextWindow)
+	cp.Behavior.IntentCooldownSeconds = cloneIntPtr(in.Behavior.IntentCooldownSeconds)
+	cp.Behavior.IntentValidSeconds = cloneInt64Ptr(in.Behavior.IntentValidSeconds)
+	cp.Behavior.TaskValiditySeconds = cloneInt64Ptr(in.Behavior.TaskValiditySeconds)
+	cp.Behavior.DailyTokenLimit = cloneIntPtr(in.Behavior.DailyTokenLimit)
+	cp.Behavior.BackgroundMaxConcurrency = cloneIntPtr(in.Behavior.BackgroundMaxConcurrency)
+	cp.Behavior.ForegroundReserve = cloneIntPtr(in.Behavior.ForegroundReserve)
+	cp.Behavior.MaxOutputTokens = cloneIntPtr(in.Behavior.MaxOutputTokens)
+	cp.Proactive.DryRun = cloneBoolPtr(in.Proactive.DryRun)
+	cp.Proactive.KernelLearning = cloneBoolPtr(in.Proactive.KernelLearning)
+	if in.Proactive.AllowedActions != nil {
+		cp.Proactive.AllowedActions = append([]string(nil), in.Proactive.AllowedActions...)
 	}
 
 	if in.Extra != nil {
@@ -2671,6 +2790,90 @@ func (m *Manager) Set(key, value string) error {
 		var n int
 		fmt.Sscanf(value, "%d", &n)
 		m.config.Proactive.KernelMinSamples = n
+	case "proactive.controller":
+		mode := strings.ToLower(strings.TrimSpace(value))
+		if mode != ProactiveControllerLegacyDryRun && mode != ProactiveControllerBehaviorIntent {
+			return fmt.Errorf("proactive.controller must be %s or %s", ProactiveControllerLegacyDryRun, ProactiveControllerBehaviorIntent)
+		}
+		m.config.Proactive.Controller = mode
+	case "behavior.enabled":
+		m.config.Behavior.Enabled = parseBool(value)
+	case "behavior.batch_size":
+		n, err := parseOptionalPositiveInt(value)
+		if err != nil {
+			return fmt.Errorf("behavior.batch_size: %w", err)
+		}
+		m.config.Behavior.BatchSize = n
+	case "behavior.event_ttl_seconds":
+		n, err := parseOptionalPositiveInt64(value)
+		if err != nil {
+			return fmt.Errorf("behavior.event_ttl_seconds: %w", err)
+		}
+		m.config.Behavior.EventTTLSeconds = n
+	case "behavior.summary_window":
+		n, err := parseOptionalPositiveInt(value)
+		if err != nil {
+			return fmt.Errorf("behavior.summary_window: %w", err)
+		}
+		m.config.Behavior.SummaryWindow = n
+	case "behavior.recent_context_window":
+		n, err := parseOptionalPositiveInt(value)
+		if err != nil {
+			return fmt.Errorf("behavior.recent_context_window: %w", err)
+		}
+		m.config.Behavior.RecentContextWindow = n
+	case "behavior.intent_cooldown_seconds":
+		n, err := parseOptionalPositiveInt(value)
+		if err != nil {
+			return fmt.Errorf("behavior.intent_cooldown_seconds: %w", err)
+		}
+		m.config.Behavior.IntentCooldownSeconds = n
+	case "behavior.intent_valid_seconds":
+		n, err := parseOptionalPositiveInt64(value)
+		if err != nil {
+			return fmt.Errorf("behavior.intent_valid_seconds: %w", err)
+		}
+		m.config.Behavior.IntentValidSeconds = n
+	case "behavior.task_validity_seconds":
+		n, err := parseOptionalPositiveInt64(value)
+		if err != nil {
+			return fmt.Errorf("behavior.task_validity_seconds: %w", err)
+		}
+		m.config.Behavior.TaskValiditySeconds = n
+	case "behavior.daily_token_limit":
+		n, err := parseOptionalPositiveInt(value)
+		if err != nil {
+			return fmt.Errorf("behavior.daily_token_limit: %w", err)
+		}
+		m.config.Behavior.DailyTokenLimit = n
+	case "behavior.background_max_concurrency":
+		n, err := parseOptionalPositiveInt(value)
+		if err != nil {
+			return fmt.Errorf("behavior.background_max_concurrency: %w", err)
+		}
+		m.config.Behavior.BackgroundMaxConcurrency = n
+	case "behavior.foreground_reserve":
+		n, err := parseOptionalPositiveInt(value)
+		if err != nil {
+			return fmt.Errorf("behavior.foreground_reserve: %w", err)
+		}
+		m.config.Behavior.ForegroundReserve = n
+	case "behavior.scope_id":
+		m.config.Behavior.ScopeID = strings.TrimSpace(value)
+	case "behavior.upload_enabled":
+		m.config.Behavior.UploadEnabled = parseBool(value)
+	case "behavior.max_output_tokens":
+		n, err := parseOptionalPositiveInt(value)
+		if err != nil {
+			return fmt.Errorf("behavior.max_output_tokens: %w", err)
+		}
+		m.config.Behavior.MaxOutputTokens = n
+	case "behavior.model":
+		m.config.Behavior.Model = strings.TrimSpace(value)
+	case "behavior.listen_addr":
+		m.config.Behavior.ListenAddr = strings.TrimSpace(value)
+	case "behavior.token":
+		m.config.Behavior.Token = strings.TrimSpace(value)
 	case "tools.filesystem.allowed_read_roots":
 		m.config.Tools.Filesystem.AllowedReadRoots = splitCSV(value)
 	case "tools.filesystem.allowed_write_roots":
@@ -3144,6 +3347,46 @@ func (m *Manager) Set(key, value string) error {
 		m.config.Extra[key] = value
 	}
 	return nil
+}
+
+func cloneIntPtr(in *int) *int {
+	if in == nil {
+		return nil
+	}
+	v := *in
+	return &v
+}
+
+func cloneInt64Ptr(in *int64) *int64 {
+	if in == nil {
+		return nil
+	}
+	v := *in
+	return &v
+}
+
+func cloneBoolPtr(in *bool) *bool {
+	if in == nil {
+		return nil
+	}
+	v := *in
+	return &v
+}
+
+func parseOptionalPositiveInt(value string) (*int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || n <= 0 {
+		return nil, fmt.Errorf("must be a positive integer")
+	}
+	return &n, nil
+}
+
+func parseOptionalPositiveInt64(value string) (*int64, error) {
+	n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil || n <= 0 {
+		return nil, fmt.Errorf("must be a positive integer")
+	}
+	return &n, nil
 }
 
 func parseBool(s string) bool {

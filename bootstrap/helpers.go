@@ -2,7 +2,6 @@ package bootstrap
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -401,7 +400,7 @@ func BuildConfiguredProvider(c *config.Config, registry *provider.Registry) (pro
 }
 
 func InitProactiveRuntime(homeDir string, cfg config.ProactiveConfig) (*proactive.Store, error) {
-	if !cfg.Enabled {
+	if !cfg.Enabled || !cfg.ControllerModeAllowsLegacyLoop() {
 		return nil, nil
 	}
 	store, err := proactive.OpenStore(ProactiveStorePath(homeDir, cfg.StorePath))
@@ -428,15 +427,15 @@ func ProactiveStorePath(homeDir, configured string) string {
 // transaction and an estimator transaction have no shared commit, and merging
 // the files would not create one.
 func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig, behaviorCfg config.BehaviorConfig, chat provider.Provider, sessions *session.Manager) (*behavior.Store, *behavior.Collector, *behavior.Controller, error) {
+	if err := config.ValidateProactiveEnablement(legacy, behaviorCfg); err != nil {
+		return nil, nil, nil, err
+	}
 	settings := behaviorSettings(behaviorCfg)
 	if !settings.Enabled {
 		return nil, nil, nil, nil
 	}
 	if err := settings.Validate(); err != nil {
 		return nil, nil, nil, err
-	}
-	if legacy.Enabled {
-		return nil, nil, nil, fmt.Errorf("behavior: legacy proactive controller and behavior pipeline are both enabled")
 	}
 	if path := strings.TrimSpace(os.Getenv("LUCKYAGENT_BEHAVIOR_E2E_PROVIDER")); path != "" {
 		chat = &behavior.RecordingFileProvider{Path: path}
@@ -471,6 +470,7 @@ func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig, behavi
 		_ = store.Close()
 		return nil, nil, nil, err
 	}
+	controller.SetMode(proactive.Mode{Controller: legacy.ControllerMode()})
 	// A missing upload row may be seeded from config. An existing row, including
 	// an explicit off, is the authority and survives a restart.
 	state, err := store.UploadState(context.Background(), scopeID)
@@ -602,25 +602,8 @@ func (s sessionContext) Recent(_ context.Context, scopeID string, limit int) ([]
 	return lines, nil
 }
 
-func behaviorSettingsRaw(homeDir string) (json.RawMessage, error) {
-	data, err := os.ReadFile(filepath.Join(homeDir, "config.json"))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var doc struct {
-		Behavior json.RawMessage `json:"behavior"`
-	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, err
-	}
-	return doc.Behavior, nil
-}
-
 func InitProactiveRuntimeService(homeDir string, cfg config.ProactiveConfig, store *proactive.Store) *proactive.RuntimeService {
-	if store == nil || !cfg.Enabled || cfg.ActionIntervalSecs <= 0 {
+	if store == nil || !cfg.Enabled || !cfg.ControllerModeAllowsLegacyLoop() || cfg.ActionIntervalSecs <= 0 {
 		return nil
 	}
 	workspaceDir, _ := os.Getwd()
@@ -646,6 +629,7 @@ func InitProactiveRuntimeService(homeDir string, cfg config.ProactiveConfig, sto
 	executor := proactive.NewActionExecutor(proactive.ActionPolicy{
 		Enabled:        cfg.Enabled,
 		DryRun:         dryRun,
+		Controller:     cfg.ControllerMode(),
 		MaxActions:     cfg.MaxActions,
 		Cooldown:       time.Duration(cfg.ActionCooldownSecs) * time.Second,
 		WorkspaceDir:   workspaceDir,

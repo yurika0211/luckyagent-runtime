@@ -10,7 +10,7 @@ import (
 func headForProposal(t *testing.T, store *Store, scope string, seq uint64) {
 	t.Helper()
 	ctx := context.Background()
-	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	if _, err := store.db.ExecContext(ctx, `
 		INSERT INTO intent_snapshots (
 			snapshot_id, seq, source_batch_id, scope_id, body, observed_until,

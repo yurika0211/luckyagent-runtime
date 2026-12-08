@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/yurika0211/luckyagent-runtime/proactive"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 
 	"database/sql"
@@ -41,6 +42,7 @@ type Controller struct {
 	now      func() time.Time
 
 	mu      sync.Mutex
+	mode    proactive.Mode
 	cancel  context.CancelFunc
 	done    chan struct{}
 	running bool
@@ -117,8 +119,25 @@ func NewController(store *Store, settings Settings, model Model, source ContextS
 	return &Controller{
 		store: store, settings: settings, model: model, context: source,
 		scopeID: scopeID, now: func() time.Time { return time.Now().UTC() },
+		mode:        proactive.Mode{Controller: proactive.ControllerBehaviorIntent},
 		inputTokens: estimateInput(settings), outputLimit: defaultOutputLimit(settings),
 	}, nil
+}
+
+// SetMode configures the active proactive controller mode. When mode is not
+// behavior_intent, RunOnce is a no-op so legacy_dry_run and behavior_intent
+// never run side-by-side.
+func (c *Controller) SetMode(mode proactive.Mode) {
+	c.mu.Lock()
+	c.mode = mode
+	c.mu.Unlock()
+}
+
+// Mode returns the configured proactive controller mode.
+func (c *Controller) Mode() proactive.Mode {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.mode
 }
 
 // defaultOutputLimit keeps a call inside the daily budget when that budget
@@ -262,6 +281,10 @@ func (c *Controller) loop(ctx context.Context) {
 // RunOnce seals one full batch when enough events exist, then publishes every
 // sealed batch once. An empty buffer does not call the model.
 func (c *Controller) RunOnce(ctx context.Context) error {
+	if !c.Mode().BehaviorActive() {
+		c.noteOutcome("legacy_controller_active")
+		return nil
+	}
 	now := c.now()
 	n := *c.settings.BatchSize
 	if _, err := c.store.Seal(ctx, c.scopeID, n, now); err != nil && !isNotEnough(err) {
@@ -396,11 +419,11 @@ func (c *Controller) consumeDecided(ctx context.Context, now time.Time) error {
 			}
 			continue
 		}
-		_, authorized, err := c.store.deviceGrant(ctx, snap.ScopeID, snap.Source, deviceKey(snap.DeviceID))
+		gen, authorized, err := c.store.deviceGrant(ctx, snap.ScopeID, snap.Source, deviceKey(snap.DeviceID))
 		if err != nil {
 			return err
 		}
-		if !authorized {
+		if !authorized || gen != snap.GrantGeneration {
 			if err := c.recordConsume(ctx, snap.SnapshotID, "skipped_unauthorized", false, true); err != nil {
 				return err
 			}
@@ -644,7 +667,7 @@ func evidenceQuotes(intents []Intent, summaries []string) bool {
 func (s *Store) BatchSummaries(ctx context.Context, batchID string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT e.summary FROM behavior_batch_events b
-		JOIN behavior_events e ON e.event_id = b.event_id
+		JOIN behavior_events e ON e.scope_id = b.scope_id AND e.event_id = b.event_id
 		WHERE b.batch_id = ?
 		ORDER BY b.position`, batchID)
 	if err != nil {

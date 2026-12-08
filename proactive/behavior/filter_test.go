@@ -68,6 +68,69 @@ func TestSensitiveAppIsDroppedWhole(t *testing.T) {
 	}
 }
 
+func TestFilterDropsBearerSKAKIAAndGitHubSecretsAndRedactsContext(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC)
+	filter := &Filter{}
+	cases := []struct {
+		name   string
+		text   string
+		secret string
+	}{
+		{"space bearer", "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload", "eyJhbGciOiJIUzI1NiJ9.payload"},
+		{"openai sk", "copied sk-proj1234567890abcdef into editor", "sk-proj1234567890abcdef"},
+		{"aws akia", "export AWS=AKIAIOSFODNN7EXAMPLE in shell", "AKIAIOSFODNN7EXAMPLE"},
+		{"github ghp", "using ghp_1234567890abcdefghij123456 for push", "ghp_1234567890abcdefghij123456"},
+		{"xy token", "header xy12-abcdefghijklmnopqrstuvwx sent", "xy12-abcdefghijklmnopqrstuvwx"},
+	}
+	for i, tc := range cases {
+		event := eventAt("sec-"+string(rune('a'+i)), now, now.Add(time.Hour))
+		event.Summary = tc.text
+		inserted, reason, err := store.InsertFiltered(ctx, filter, event)
+		if err != nil || inserted || reason != DropSensitiveText {
+			t.Fatalf("%s: inserted=%v reason=%s err=%v", tc.name, inserted, reason, err)
+		}
+		cleaned, ok := RedactContext(tc.text)
+		if ok && strings.Contains(cleaned, tc.secret) {
+			t.Fatalf("%s: RedactContext leaked secret: %q", tc.name, cleaned)
+		}
+	}
+	raw, err := readDBText(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		if strings.Contains(raw, tc.secret) {
+			t.Fatalf("%s secret reached sqlite", tc.name)
+		}
+	}
+}
+
+func TestFilterDropsDeniedWindows(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC)
+	filter := &Filter{DeniedWindows: map[string]bool{"Private Browsing": true}}
+	event := eventAt("win-1", now, now.Add(time.Hour))
+	event.Window = "Private Browsing"
+	event.Summary = "browsing page"
+	inserted, reason, err := store.InsertFiltered(ctx, filter, event)
+	if err != nil || inserted || reason != DropUnauthorizedWindow {
+		t.Fatalf("denied window: inserted=%v reason=%s err=%v", inserted, reason, err)
+	}
+	if filter.Stats().DroppedUnauthorizedWindow != 1 || filter.Stats().Accepted != 0 {
+		t.Fatalf("stats = %+v", filter.Stats())
+	}
+	var rows int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM behavior_events`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("denied window wrote %d rows", rows)
+	}
+}
+
 func (r DropReason) String() string { return string(r) }
 
 func readDBText(store *Store) (string, error) {

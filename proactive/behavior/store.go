@@ -147,6 +147,83 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	var eventPKCount int
+	if err := s.db.QueryRow(`
+		SELECT COUNT(*) FROM pragma_table_info('behavior_events') WHERE pk > 0`).Scan(&eventPKCount); err != nil {
+		return err
+	}
+	if eventPKCount < 2 {
+		// Rebuild behavior_events to scope event_id uniqueness by (scope_id, event_id).
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`
+			CREATE TABLE behavior_events_v2 (
+				event_id TEXT NOT NULL,
+				device_id TEXT NOT NULL,
+				source TEXT NOT NULL,
+				app_id TEXT NOT NULL DEFAULT '',
+				grant_generation INTEGER NOT NULL,
+				scope_id TEXT NOT NULL,
+				summary TEXT NOT NULL,
+				observed_at TEXT NOT NULL,
+				received_at TEXT NOT NULL,
+				expires_at TEXT NOT NULL,
+				batch_id TEXT,
+				PRIMARY KEY (scope_id, event_id)
+			);
+			INSERT INTO behavior_events_v2 (
+				event_id, device_id, source, app_id, grant_generation, scope_id, summary,
+				observed_at, received_at, expires_at, batch_id
+			) SELECT event_id, device_id, source, app_id, grant_generation, scope_id, summary,
+				observed_at, received_at, expires_at, batch_id FROM behavior_events;
+			DROP TABLE behavior_events;
+			ALTER TABLE behavior_events_v2 RENAME TO behavior_events;
+			CREATE INDEX IF NOT EXISTS behavior_events_open
+				ON behavior_events (scope_id, expires_at)
+				WHERE batch_id IS NULL;
+		`); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	var batchEventScope int
+	if err := s.db.QueryRow(`
+		SELECT COUNT(*) FROM pragma_table_info('behavior_batch_events') WHERE name = 'scope_id'`).Scan(&batchEventScope); err != nil {
+		return err
+	}
+	if batchEventScope == 0 {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`
+			CREATE TABLE behavior_batch_events_v2 (
+				batch_id TEXT NOT NULL,
+				scope_id TEXT NOT NULL DEFAULT '',
+				event_id TEXT NOT NULL,
+				position INTEGER NOT NULL,
+				PRIMARY KEY (batch_id, event_id),
+				UNIQUE (scope_id, event_id)
+			);
+			INSERT INTO behavior_batch_events_v2 (batch_id, scope_id, event_id, position)
+			SELECT bbe.batch_id, COALESCE(bb.scope_id, ''), bbe.event_id, bbe.position
+			FROM behavior_batch_events bbe
+			LEFT JOIN behavior_batches bb ON bb.batch_id = bbe.batch_id;
+			DROP TABLE behavior_batch_events;
+			ALTER TABLE behavior_batch_events_v2 RENAME TO behavior_batch_events;
+		`); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -160,7 +237,7 @@ func (s *Store) Close() error {
 func (s *Store) init() error {
 	_, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS behavior_events (
-			event_id TEXT PRIMARY KEY,
+			event_id TEXT NOT NULL,
 			device_id TEXT NOT NULL,
 			source TEXT NOT NULL,
 			app_id TEXT NOT NULL DEFAULT '',
@@ -170,7 +247,8 @@ func (s *Store) init() error {
 			observed_at TEXT NOT NULL,
 			received_at TEXT NOT NULL,
 			expires_at TEXT NOT NULL,
-			batch_id TEXT
+			batch_id TEXT,
+			PRIMARY KEY (scope_id, event_id)
 		);
 		CREATE TABLE IF NOT EXISTS behavior_batches (
 			batch_id TEXT PRIMARY KEY,
@@ -239,10 +317,11 @@ func (s *Store) init() error {
 		);
 		CREATE TABLE IF NOT EXISTS behavior_batch_events (
 			batch_id TEXT NOT NULL,
+			scope_id TEXT NOT NULL DEFAULT '',
 			event_id TEXT NOT NULL,
 			position INTEGER NOT NULL,
 			PRIMARY KEY (batch_id, event_id),
-			UNIQUE (event_id)
+			UNIQUE (scope_id, event_id)
 		);
 		CREATE INDEX IF NOT EXISTS behavior_events_open
 			ON behavior_events (scope_id, expires_at)
@@ -270,7 +349,7 @@ func insertEvent(ctx context.Context, exec interface {
 			event_id, device_id, source, app_id, grant_generation, scope_id, summary,
 			observed_at, received_at, expires_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(event_id) DO NOTHING`,
+		ON CONFLICT(scope_id, event_id) DO NOTHING`,
 		event.EventID,
 		event.DeviceID,
 		event.Source,
@@ -372,10 +451,10 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 		source     string
 		generation uint64
 	}
+	groups := make(map[grantKey][]string)
 	var chosen grantKey
-	var chosenSet bool
 	var ids []string
-	var pending int
+	var maxPending int
 	for rows.Next() {
 		var id, device, source string
 		var generation uint64
@@ -384,17 +463,16 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 			return BehaviorBatch{}, err
 		}
 		key := grantKey{device: device, source: source, generation: generation}
-		if !chosenSet {
+		list := append(groups[key], id)
+		groups[key] = list
+		if len(list) > maxPending {
+			maxPending = len(list)
+		}
+		if len(list) == n {
 			chosen = key
-			chosenSet = true
+			ids = list
+			break
 		}
-		if key != chosen {
-			continue
-		}
-		if len(ids) < n {
-			ids = append(ids, id)
-		}
-		pending++
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -402,7 +480,7 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 	}
 	_ = rows.Close()
 	if len(ids) < n {
-		return BehaviorBatch{}, ErrNotEnoughEvents{Have: pending, Need: n}
+		return BehaviorBatch{}, ErrNotEnoughEvents{Have: maxPending, Need: n}
 	}
 	grant := chosen.generation
 
@@ -431,13 +509,13 @@ func (s *Store) Seal(ctx context.Context, scopeID string, n int, now time.Time) 
 	}
 	for i, id := range ids {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO behavior_batch_events (batch_id, event_id, position)
-			VALUES (?, ?, ?)`, batch.BatchID, id, i); err != nil {
+			INSERT INTO behavior_batch_events (batch_id, scope_id, event_id, position)
+			VALUES (?, ?, ?, ?)`, batch.BatchID, scopeID, id, i); err != nil {
 			return BehaviorBatch{}, err
 		}
 		res, err := tx.ExecContext(ctx, `
 			UPDATE behavior_events SET batch_id = ?
-			WHERE event_id = ? AND batch_id IS NULL`, batch.BatchID, id)
+			WHERE scope_id = ? AND event_id = ? AND batch_id IS NULL`, batch.BatchID, scopeID, id)
 		if err != nil {
 			return BehaviorBatch{}, err
 		}

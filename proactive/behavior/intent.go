@@ -131,7 +131,11 @@ func (s *Store) Publish(ctx context.Context, grant Grant, model Model, batch Beh
 			return false, err
 		}
 	}
-	claimed, err := s.claimProcessing(ctx, batch.BatchID)
+	claimAt := now
+	if claimAt.IsZero() {
+		claimAt = before.now
+	}
+	claimed, err := s.claimProcessing(ctx, batch.BatchID, claimAt)
 	if err != nil || !claimed {
 		return false, err
 	}
@@ -229,11 +233,14 @@ func (s *Store) authorizationNow(ctx context.Context, grant Grant, scopeID strin
 // claimProcessing moves sealed → processing for one batch. A batch that is
 // already processing or decided is not claimed again, so two callers cannot
 // both send it to the model.
-func (s *Store) claimProcessing(ctx context.Context, batchID string) (bool, error) {
+func (s *Store) claimProcessing(ctx context.Context, batchID string, now time.Time) (bool, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE behavior_batches SET state = ?, claimed_at = ?, attempt = attempt + 1
 		WHERE batch_id = ? AND state = ?`,
-		BatchProcessing, utc(time.Now().UTC()), batchID, BatchSealed)
+		BatchProcessing, utc(now), batchID, BatchSealed)
 	if err != nil {
 		return false, err
 	}

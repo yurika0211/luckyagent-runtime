@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -92,6 +94,165 @@ func TestIngressFocusBecomesProposalWithoutManualSeal(t *testing.T) {
 	}
 	if llm.calls != 1 {
 		t.Fatalf("revoke started another model call: %d", llm.calls)
+	}
+}
+
+func TestIngressPauseAndResumePersistAcrossRestart(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "behavior.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector := newCollector(t, store)
+	ingress := &Ingress{Collector: collector, Store: store, ScopeID: "user-1", Token: "tok"}
+	srv := httptest.NewServer(ingress)
+	defer srv.Close()
+
+	// Pause before any grant must not invent an authorized grant.
+	beforeGrant := postJSON(t, srv.URL+"/behavior/grant", "tok", `{"source":"own_focus","device_id":"desktop","pause":true}`)
+	if !bytes.Contains(beforeGrant, []byte(`"reason":"not authorized"`)) {
+		t.Fatalf("pause before grant = %s", beforeGrant)
+	}
+
+	// Conflicting grant actions return 400.
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/behavior/grant", bytes.NewBufferString(`{"source":"own_focus","device_id":"desktop","pause":true,"resume":true}`))
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("conflicting actions status = %d, want 400", resp.StatusCode)
+	}
+
+	// Authorize -> generation 1.
+	grantRaw := postJSON(t, srv.URL+"/behavior/grant", "tok", `{"source":"own_focus","device_id":"desktop","confirm":true}`)
+	var grantResp struct {
+		Generation uint64 `json:"generation"`
+		Authorized bool   `json:"authorized"`
+		Paused     bool   `json:"paused"`
+		Revoked    bool   `json:"revoked"`
+		Reason     string `json:"reason"`
+	}
+	if err := json.Unmarshal(grantRaw, &grantResp); err != nil || !grantResp.Authorized || grantResp.Paused || grantResp.Generation != 1 {
+		t.Fatalf("authorize = %s err=%v", grantRaw, err)
+	}
+
+	// Pause -> keeps generation 1, sets authorized=false, paused=true.
+	pauseRaw := postJSON(t, srv.URL+"/behavior/grant", "tok", `{"source":"own_focus","device_id":"desktop","pause":true}`)
+	grantResp = struct {
+		Generation uint64 `json:"generation"`
+		Authorized bool   `json:"authorized"`
+		Paused     bool   `json:"paused"`
+		Revoked    bool   `json:"revoked"`
+		Reason     string `json:"reason"`
+	}{}
+	if err := json.Unmarshal(pauseRaw, &grantResp); err != nil || grantResp.Authorized || !grantResp.Paused || grantResp.Generation != 1 {
+		t.Fatalf("pause = %s err=%v", pauseRaw, err)
+	}
+
+	// Events while paused are rejected.
+	pausedEv := postJSON(t, srv.URL+"/behavior/events", "tok", `{"event_id":"ev-paused","device_id":"desktop","source":"own_focus","app_id":"lucky-agent","summary":"focus","grant_generation":1}`)
+	if bytes.Contains(pausedEv, []byte(`"accepted":true`)) {
+		t.Fatalf("event accepted while paused: %s", pausedEv)
+	}
+
+	// Simulate restart: close and reopen SQLite.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	ingress.Store = reopened
+	ingress.Collector = newCollector(t, reopened)
+
+	statusRaw := postJSON(t, srv.URL+"/behavior/grant/status", "tok", `{"device_id":"desktop"}`)
+	grantResp = struct {
+		Generation uint64 `json:"generation"`
+		Authorized bool   `json:"authorized"`
+		Paused     bool   `json:"paused"`
+		Revoked    bool   `json:"revoked"`
+		Reason     string `json:"reason"`
+	}{}
+	if err := json.Unmarshal(statusRaw, &grantResp); err != nil || grantResp.Generation != 1 || grantResp.Authorized || !grantResp.Paused {
+		t.Fatalf("status after restart = %s err=%v", statusRaw, err)
+	}
+
+	// Resume -> keeps generation 1, restores authorized=true, paused=false.
+	resumeRaw := postJSON(t, srv.URL+"/behavior/grant", "tok", `{"source":"own_focus","device_id":"desktop","resume":true}`)
+	grantResp = struct {
+		Generation uint64 `json:"generation"`
+		Authorized bool   `json:"authorized"`
+		Paused     bool   `json:"paused"`
+		Revoked    bool   `json:"revoked"`
+		Reason     string `json:"reason"`
+	}{}
+	if err := json.Unmarshal(resumeRaw, &grantResp); err != nil || grantResp.Generation != 1 || !grantResp.Authorized || grantResp.Paused {
+		t.Fatalf("resume = %s err=%v", resumeRaw, err)
+	}
+
+	// Event with generation 1 succeeds after resume.
+	okEv := postJSON(t, srv.URL+"/behavior/events", "tok", `{"event_id":"ev-resumed","device_id":"desktop","source":"own_focus","app_id":"lucky-agent","summary":"focus","grant_generation":1}`)
+	if !bytes.Contains(okEv, []byte(`"accepted":true`)) || !bytes.Contains(okEv, []byte(`"inserted":true`)) {
+		t.Fatalf("event after resume = %s", okEv)
+	}
+
+	// Revoke -> resume must be refused afterwards.
+	revokeRaw := postJSON(t, srv.URL+"/behavior/grant", "tok", `{"source":"own_focus","device_id":"desktop","revoke":true,"confirm":true}`)
+	if !bytes.Contains(revokeRaw, []byte(`"revoked":true`)) {
+		t.Fatalf("revoke = %s", revokeRaw)
+	}
+	resumeAfterRevoke := postJSON(t, srv.URL+"/behavior/grant", "tok", `{"source":"own_focus","device_id":"desktop","resume":true}`)
+	if !bytes.Contains(resumeAfterRevoke, []byte(`"reason":"not authorized"`)) {
+		t.Fatalf("resume after revoke = %s", resumeAfterRevoke)
+	}
+}
+
+func TestIngressDuplicateLookupIsScoped(t *testing.T) {
+	store := openTestStore(t)
+	collector := newCollector(t, store)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	genA, err := collector.AuthorizeDevice(ctx, "scope-a", SourceOwnFocus, "desk", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := collector.Record(ctx, Observation{
+		EventID: "shared-evt", DeviceID: "desk", Source: SourceOwnFocus,
+		AppID: "lucky-agent", Summary: "focus-a", ScopeID: "scope-a",
+		GrantGeneration: genA, ObservedAt: now,
+	}, now); err != nil || !ok {
+		t.Fatalf("scope-a record: ok=%v err=%v", ok, err)
+	}
+
+	// Scope B is NOT authorized yet; posting same event_id must NOT report duplicate=true.
+	srvB := httptest.NewServer(&Ingress{Collector: collector, Store: store, ScopeID: "scope-b", Token: "tok-b"})
+	defer srvB.Close()
+	unauth := postJSON(t, srvB.URL+"/behavior/events", "tok-b", `{"event_id":"shared-evt","device_id":"desk","source":"own_focus","app_id":"lucky-agent","summary":"focus-b","grant_generation":1}`)
+	if bytes.Contains(unauth, []byte(`"duplicate":true`)) || !bytes.Contains(unauth, []byte(`"unauthorized_source"`)) {
+		t.Fatalf("scope-b leaked scope-a duplicate: %s", unauth)
+	}
+
+	// Once Scope B is authorized, it inserts its own copy of shared-evt and then detects its own duplicate.
+	grantRaw := postJSON(t, srvB.URL+"/behavior/grant", "tok-b", `{"source":"own_focus","device_id":"desk","confirm":true}`)
+	var grant struct {
+		Generation uint64 `json:"generation"`
+	}
+	if err := json.Unmarshal(grantRaw, &grant); err != nil || grant.Generation == 0 {
+		t.Fatalf("grant scope-b = %s err=%v", grantRaw, err)
+	}
+	firstB := postJSON(t, srvB.URL+"/behavior/events", "tok-b", `{"event_id":"shared-evt","device_id":"desk","source":"own_focus","app_id":"lucky-agent","summary":"focus-b","grant_generation":`+itoa(grant.Generation)+`}`)
+	if !bytes.Contains(firstB, []byte(`"inserted":true`)) {
+		t.Fatalf("scope-b first insert = %s", firstB)
+	}
+	dupB := postJSON(t, srvB.URL+"/behavior/events", "tok-b", `{"event_id":"shared-evt","device_id":"desk","source":"own_focus","app_id":"lucky-agent","summary":"focus-b","grant_generation":`+itoa(grant.Generation)+`}`)
+	if !bytes.Contains(dupB, []byte(`"duplicate":true`)) {
+		t.Fatalf("scope-b duplicate = %s", dupB)
 	}
 }
 
