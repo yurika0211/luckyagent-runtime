@@ -37,7 +37,7 @@ func main() {
 		Store:       store,
 		IntentValid: time.Hour,
 	}
-	size, tokens, conc := envInt("LUCKYAGENT_BEHAVIOR_E2E_BATCH", 1), envInt("LUCKYAGENT_BEHAVIOR_E2E_TOKEN_LIMIT", 100), 1
+	size, tokens, conc := envInt("LUCKYAGENT_BEHAVIOR_E2E_BATCH", 1), envInt("LUCKYAGENT_BEHAVIOR_E2E_TOKEN_LIMIT", 1000), 1
 	ttl, valid, task := time.Hour, time.Hour, 24*time.Hour
 	controller, err := behavior.NewController(store, behavior.Settings{
 		Enabled: true, BatchSize: &size, EventTTL: &ttl, IntentValid: &valid,
