@@ -16,6 +16,7 @@ import (
 	"github.com/yurika0211/luckyagent-runtime/logger"
 	"github.com/yurika0211/luckyagent-runtime/mcpclient"
 	"github.com/yurika0211/luckyagent-runtime/proactive"
+	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
 	"github.com/yurika0211/luckyagent-runtime/sandbox"
 	"github.com/yurika0211/luckyagent-runtime/session"
 	"github.com/yurika0211/luckyagent-runtime/tool"
@@ -30,27 +31,30 @@ import (
 // Components contains prepared application resources. It has no dependency on
 // an Agent implementation. Open creates resources; Start activates services.
 type Components struct {
-	Config           *config.Manager
-	Soul             SoulRuntime
-	Provider         ProviderRuntime
-	RAG              RagRuntime
-	Support          SupportRuntime
-	Memory           memory.Runtime
-	Sessions         *session.Manager
-	Sandbox          *sandbox.Manager
-	ProactiveStore   *proactive.Store
-	ProactiveRuntime *proactive.RuntimeService
-	Tasks            taskstore.Store
-	MCP              *mcpclient.Manager
-	Gateway          *gateway.GatewayManager
-	CollabRegistry   *collab.Registry
-	CollabManager    *collab.DelegateManager
-	CronStore        *cron.Store
-	CronResults      *cron.ResultStore
-	startOnce        sync.Once
-	closeOnce        sync.Once
-	closeError       error
-	closed           atomic.Bool
+	Config             *config.Manager
+	Soul               SoulRuntime
+	Provider           ProviderRuntime
+	RAG                RagRuntime
+	Support            SupportRuntime
+	Memory             memory.Runtime
+	Sessions           *session.Manager
+	Sandbox            *sandbox.Manager
+	ProactiveStore     *proactive.Store
+	ProactiveRuntime   *proactive.RuntimeService
+	BehaviorStore      *behavior.Store
+	BehaviorCollector  *behavior.Collector
+	BehaviorController *behavior.Controller
+	Tasks              taskstore.Store
+	MCP                *mcpclient.Manager
+	Gateway            *gateway.GatewayManager
+	CollabRegistry     *collab.Registry
+	CollabManager      *collab.DelegateManager
+	CronStore          *cron.Store
+	CronResults        *cron.ResultStore
+	startOnce          sync.Once
+	closeOnce          sync.Once
+	closeError         error
+	closed             atomic.Bool
 }
 
 // Open prepares the default LuckyAgent components without starting MCP,
@@ -69,6 +73,9 @@ func Open(cfg *config.Manager, injected *memory.Runtime) (_ *Components, err err
 	ApplyWebSearchEnv(cfg)
 	ApplyOpenCLIEnv(cfg)
 	c := cfg.Get()
+	if err = c.ValidateProactive(); err != nil {
+		return nil, err
+	}
 	r.Sandbox, err = sandbox.NewManager(cfg.HomeDir())
 	if err != nil {
 		return nil, fmt.Errorf("init sandbox manager: %w", err)
@@ -94,6 +101,9 @@ func Open(cfg *config.Manager, injected *memory.Runtime) (_ *Components, err err
 		return nil, err
 	}
 	r.ProactiveRuntime = InitProactiveRuntimeService(cfg.HomeDir(), c.Proactive, r.ProactiveStore)
+	if r.BehaviorStore, r.BehaviorCollector, r.BehaviorController, err = StartBehaviorPipeline(cfg.HomeDir(), c.Proactive, c.Behavior, r.Provider.Provider, r.Sessions); err != nil {
+		return nil, err
+	}
 	if r.Tasks, err = taskstore.NewFileStore(filepath.Join(cfg.HomeDir(), "tasks")); err != nil {
 		return nil, fmt.Errorf("init task store: %w", err)
 	}
@@ -231,6 +241,11 @@ func (r *Components) Start(ctx context.Context, hooks Hooks) error {
 				fmt.Printf("[proactive] start failed: %v\n", err)
 			}
 		}
+		if r.BehaviorController != nil {
+			if err := r.BehaviorController.Start(ctx); err != nil {
+				fmt.Printf("[behavior] start failed: %v\n", err)
+			}
+		}
 		skillsDir := ResolveSkillsDir(r.Config)
 		if hooks.LoadSkills != nil {
 			if info, err := os.Stat(skillsDir); err == nil && info.IsDir() {
@@ -305,6 +320,12 @@ func (r *Components) Close() error {
 		}
 		if r.ProactiveStore != nil {
 			keep(r.ProactiveStore.Close())
+		}
+		if r.BehaviorController != nil {
+			r.BehaviorController.Stop()
+		}
+		if r.BehaviorStore != nil {
+			keep(r.BehaviorStore.Close())
 		}
 		if r.Support.ComputerMgr != nil {
 			keep(r.Support.ComputerMgr.Close())

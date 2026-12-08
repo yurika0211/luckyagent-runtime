@@ -3,6 +3,12 @@ package bootstrap
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
 	"github.com/yurika0211/luckyagent-runtime/config"
 	"github.com/yurika0211/luckyagent-runtime/contextx"
 	"github.com/yurika0211/luckyagent-runtime/credentials"
@@ -14,9 +20,11 @@ import (
 	"github.com/yurika0211/luckyagent-runtime/metrics"
 	"github.com/yurika0211/luckyagent-runtime/middleware"
 	"github.com/yurika0211/luckyagent-runtime/proactive"
+	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 	"github.com/yurika0211/luckyagent-runtime/rag"
 	"github.com/yurika0211/luckyagent-runtime/resilience"
+	"github.com/yurika0211/luckyagent-runtime/session"
 	"github.com/yurika0211/luckyagent-runtime/soul"
 	"github.com/yurika0211/luckyagent-runtime/tool"
 	"github.com/yurika0211/luckyagent-tools/autonomy"
@@ -24,11 +32,6 @@ import (
 	"github.com/yurika0211/luckyagent-tools/cron"
 	"github.com/yurika0211/luckyagent-tools/memory"
 	"github.com/yurika0211/luckyagent-tools/multimodal"
-	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
-	"time"
 )
 
 /*
@@ -397,7 +400,7 @@ func BuildConfiguredProvider(c *config.Config, registry *provider.Registry) (pro
 }
 
 func InitProactiveRuntime(homeDir string, cfg config.ProactiveConfig) (*proactive.Store, error) {
-	if !cfg.Enabled {
+	if !cfg.Enabled || !cfg.ControllerModeAllowsLegacyLoop() {
 		return nil, nil
 	}
 	store, err := proactive.OpenStore(ProactiveStorePath(homeDir, cfg.StorePath))
@@ -418,8 +421,189 @@ func ProactiveStorePath(homeDir, configured string) string {
 	return filepath.Join(homeDir, configured)
 }
 
+// StartBehaviorPipeline opens the behavior database when behavior settings
+// are enabled and complete. It refuses to start when the legacy estimator
+// controller is also enabled. The two stores stay separate files: a behavior
+// transaction and an estimator transaction have no shared commit, and merging
+// the files would not create one.
+func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig, behaviorCfg config.BehaviorConfig, chat provider.Provider, sessions *session.Manager) (*behavior.Store, *behavior.Collector, *behavior.Controller, error) {
+	if err := config.ValidateProactiveEnablement(legacy, behaviorCfg); err != nil {
+		return nil, nil, nil, err
+	}
+	settings := behaviorSettings(behaviorCfg)
+	if !settings.Enabled {
+		return nil, nil, nil, nil
+	}
+	if err := settings.Validate(); err != nil {
+		return nil, nil, nil, err
+	}
+	if path := strings.TrimSpace(os.Getenv("LUCKYAGENT_BEHAVIOR_E2E_PROVIDER")); path != "" {
+		chat = &behavior.RecordingFileProvider{Path: path}
+	}
+	if chat == nil {
+		return nil, nil, nil, fmt.Errorf("behavior: provider is required when the pipeline is enabled")
+	}
+	scopeID := strings.TrimSpace(behaviorCfg.ScopeID)
+	if scopeID == "" {
+		return nil, nil, nil, fmt.Errorf("behavior: scope_id is required when the pipeline is enabled")
+	}
+	store, err := behavior.Open(filepath.Join(homeDir, "runtime", "behavior.db"))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	collector, err := behavior.NewCollector(store, &behavior.Filter{
+		SensitiveApps: map[string]bool{
+			"keepassxc": true, "org.keepassxc.keepassxc": true,
+			"gnome-keyring": true, "1password": true, "bitwarden": true,
+		},
+	}, nil, *settings.EventTTL)
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, nil, err
+	}
+	model := &behavior.ProviderModel{
+		Provider: chat, Store: store, IntentValid: *settings.IntentValid,
+		Context: sessionContext{sessions: sessions, scopeID: scopeID},
+	}
+	controller, err := behavior.NewController(store, settings, model, model.Context, scopeID)
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, nil, err
+	}
+	controller.SetMode(proactive.Mode{Controller: legacy.ControllerMode()})
+	// A missing upload row may be seeded from config. An existing row, including
+	// an explicit off, is the authority and survives a restart.
+	state, err := store.UploadState(context.Background(), scopeID)
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, nil, err
+	}
+	if !state.Exists && behaviorCfg.UploadEnabled {
+		if err := store.SetUpload(context.Background(), scopeID, true, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			_ = store.Close()
+			return nil, nil, nil, err
+		}
+	}
+	// Reserve the prompt estimate plus the configured reply cap. A missing
+	// cap refuses the model call instead of reserving one token.
+	controller.SetReservation(estimateBehaviorInput(settings), outputCap(behaviorCfg))
+	addr := strings.TrimSpace(behaviorCfg.ListenAddr)
+	if addr == "" {
+		addr = "127.0.0.1:8766"
+	}
+	if os.Getenv("LUCKYAGENT_BEHAVIOR_TEST") == "1" {
+		addr = "127.0.0.1:0"
+	}
+	controller.SetIngress(&behavior.Ingress{
+		Collector: collector, Store: store, ScopeID: scopeID, Token: behaviorToken(behaviorCfg),
+	}, addr)
+	return store, collector, controller, nil
+}
+
+// estimateBehaviorInput counts the fixed prompt plus one summary line per
+// event in a full batch. Four characters approximate one token.
+func estimateBehaviorInput(settings behavior.Settings) int {
+	const preamble = "Read the sanitized behavior summaries and recent context. Reply with one JSON object."
+	lines := 1
+	if settings.BatchSize != nil && *settings.BatchSize > 0 {
+		lines = *settings.BatchSize
+	}
+	chars := len(preamble) + lines*len("LuckyAgent window focused")
+	tokens := chars / 4
+	if tokens < 1 {
+		tokens = 1
+	}
+	return tokens
+}
+
+func outputCap(cfg config.BehaviorConfig) int {
+	if cfg.MaxOutputTokens != nil && *cfg.MaxOutputTokens > 0 {
+		return *cfg.MaxOutputTokens
+	}
+	return 0
+}
+
+func behaviorToken(cfg config.BehaviorConfig) string {
+	if token := strings.TrimSpace(os.Getenv("LUCKYAGENT_BEHAVIOR_TOKEN")); token != "" {
+		return token
+	}
+	if token := strings.TrimSpace(cfg.Token); token != "" {
+		return token
+	}
+	return ""
+}
+
+func behaviorSettings(cfg config.BehaviorConfig) behavior.Settings {
+	settings := behavior.Settings{
+		Enabled: cfg.Enabled, BatchSize: cfg.BatchSize, DailyTokenLimit: cfg.DailyTokenLimit,
+		BackgroundMaxConcurrency: cfg.BackgroundMaxConcurrency,
+	}
+	if cfg.EventTTLSeconds != nil {
+		ttl := time.Duration(*cfg.EventTTLSeconds) * time.Second
+		settings.EventTTL = &ttl
+	}
+	if cfg.IntentValidSeconds != nil {
+		valid := time.Duration(*cfg.IntentValidSeconds) * time.Second
+		settings.IntentValid = &valid
+	}
+	if cfg.TaskValiditySeconds != nil {
+		task := time.Duration(*cfg.TaskValiditySeconds) * time.Second
+		settings.TaskValidity = &task
+	}
+	return settings
+}
+
+type sessionContext struct {
+	sessions *session.Manager
+	scopeID  string
+}
+
+func (s sessionContext) Recent(_ context.Context, scopeID string, limit int) ([]behavior.ContextLine, error) {
+	if s.sessions == nil || limit <= 0 {
+		return nil, nil
+	}
+	scopeID = strings.TrimSpace(scopeID)
+	if scopeID == "" {
+		scopeID = s.scopeID
+	}
+	if scopeID == "" {
+		return nil, nil
+	}
+	var latest session.SessionInfo
+	var found bool
+	for _, info := range s.sessions.ListInfo() {
+		if strings.TrimSpace(info.Project) != scopeID {
+			continue
+		}
+		if !found || info.UpdatedAt.After(latest.UpdatedAt) {
+			latest = info
+			found = true
+		}
+	}
+	if !found {
+		return nil, nil
+	}
+	sess, ok := s.sessions.Get(latest.ID)
+	if !ok || sess == nil {
+		return nil, nil
+	}
+	messages := sess.GetMessages(limit)
+	var lines []behavior.ContextLine
+	for _, message := range messages {
+		text, ok := behavior.RedactContext(message.Content)
+		if !ok || text == "" {
+			continue
+		}
+		lines = append(lines, behavior.ContextLine{Role: message.Role, Text: text})
+	}
+	if len(lines) > limit {
+		lines = lines[len(lines)-limit:]
+	}
+	return lines, nil
+}
+
 func InitProactiveRuntimeService(homeDir string, cfg config.ProactiveConfig, store *proactive.Store) *proactive.RuntimeService {
-	if store == nil || !cfg.Enabled || cfg.ActionIntervalSecs <= 0 {
+	if store == nil || !cfg.Enabled || !cfg.ControllerModeAllowsLegacyLoop() || cfg.ActionIntervalSecs <= 0 {
 		return nil
 	}
 	workspaceDir, _ := os.Getwd()
@@ -445,6 +629,7 @@ func InitProactiveRuntimeService(homeDir string, cfg config.ProactiveConfig, sto
 	executor := proactive.NewActionExecutor(proactive.ActionPolicy{
 		Enabled:        cfg.Enabled,
 		DryRun:         dryRun,
+		Controller:     cfg.ControllerMode(),
 		MaxActions:     cfg.MaxActions,
 		Cooldown:       time.Duration(cfg.ActionCooldownSecs) * time.Second,
 		WorkspaceDir:   workspaceDir,
