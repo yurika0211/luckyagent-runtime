@@ -712,3 +712,79 @@ func TestRetryWithStreamPreservesFinalUsage(t *testing.T) {
 		t.Fatalf("unexpected retry usage: %#v tokens=%d", resp.Usage, resp.TokensUsed)
 	}
 }
+
+func TestOpenAIStreamsPreserveReasoningDeltaWhitespaceAndRepeats(t *testing.T) {
+	orig := openAIHTTPClient
+	t.Cleanup(func() { openAIHTTPClient = orig })
+
+	t.Run("chat_completions", func(t *testing.T) {
+		openAIHTTPClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			sse := strings.Join([]string{
+				`data: {"choices":[{"index":0,"delta":{"reasoning_content":"First"},"finish_reason":""}]}`,
+				`data: {"choices":[{"index":0,"delta":{"reasoning_content":" line"},"finish_reason":""}]}`,
+				`data: {"choices":[{"index":0,"delta":{"reasoning_content":"\n\n- step"},"finish_reason":""}]}`,
+				`data: {"choices":[{"index":0,"delta":{"reasoning_content":"哈哈"},"finish_reason":""}]}`,
+				`data: {"choices":[{"index":0,"delta":{"reasoning_content":"哈哈"},"finish_reason":""}]}`,
+				`data: {"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}`,
+				`data: [DONE]`,
+				"",
+			}, "\n")
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(sse)), Request: req}, nil
+		})}
+
+		cfg := Config{LlmProvider: LlmProvider{BaseURL: "https://api.openai.com/v1", APIKey: "sk-test", Model: "gpt-5.4-mini"}}
+		ch, err := callOpenAIStream(context.Background(), cfg, []Message{{Role: "user", Content: "hi"}}, CallOptions{})
+		if err != nil {
+			t.Fatalf("callOpenAIStream error = %v", err)
+		}
+		var deltas []string
+		for chunk := range ch {
+			if chunk.Err != nil {
+				t.Fatalf("unexpected chunk err: %v", chunk.Err)
+			}
+			if chunk.ReasoningContent != "" {
+				deltas = append(deltas, chunk.ReasoningContent)
+			}
+		}
+		want := []string{"First", " line", "\n\n- step", "哈哈", "哈哈"}
+		if strings.Join(deltas, "") != "First line\n\n- step哈哈哈哈" || len(deltas) != len(want) {
+			t.Fatalf("chat completions reasoning deltas = %#v, want %#v", deltas, want)
+		}
+	})
+
+	t.Run("responses_api", func(t *testing.T) {
+		openAIHTTPClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			sse := strings.Join([]string{
+				`event: response.reasoning_summary_text.delta`,
+				`data: {"type":"response.reasoning_summary_text.delta","delta":"Plan"}`,
+				``,
+				`event: response.reasoning_summary_text.delta`,
+				`data: {"type":"response.reasoning_summary_text.delta","delta":" next"}`,
+				``,
+				`event: response.reasoning_summary_text.delta`,
+				`data: {"type":"response.reasoning_summary_text.delta","delta":"\n\n  * detail"}`,
+				``,
+				`event: response.completed`,
+				`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}`,
+				``,
+			}, "\n")
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(sse)), Request: req}, nil
+		})}
+
+		cfg := Config{LlmProvider: LlmProvider{BaseURL: "https://api.openai.com/v1", APIKey: "sk-test", Model: "gpt-5.4", Protocol: "openai_responses"}}
+		ch, err := callOpenAIResponsesStream(context.Background(), cfg, []Message{{Role: "user", Content: "hi"}}, CallOptions{})
+		if err != nil {
+			t.Fatalf("callOpenAIResponsesStream error = %v", err)
+		}
+		var got strings.Builder
+		for chunk := range ch {
+			if chunk.Err != nil {
+				t.Fatalf("unexpected chunk err: %v", chunk.Err)
+			}
+			got.WriteString(chunk.ReasoningContent)
+		}
+		if got.String() != "Plan next\n\n  * detail" {
+			t.Fatalf("responses reasoning = %q, want %q", got.String(), "Plan next\n\n  * detail")
+		}
+	})
+}
