@@ -217,3 +217,40 @@ func (intent Intent) Acceptance() []string {
 	}
 	return intent.AcceptanceCriteria
 }
+
+// ListProposals returns persisted research proposals for scopeID.
+func (s *Store) ListProposals(ctx context.Context, scopeID string, openOnly bool) ([]ResearchProposal, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("behavior: store is required")
+	}
+	query := `SELECT body, proposal_id, snapshot_seq FROM behavior_proposals WHERE scope_id = ?`
+	if openOnly {
+		query += ` AND open = 1`
+	}
+	query += ` ORDER BY snapshot_seq DESC`
+	rows, err := s.db.QueryContext(ctx, query, scopeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ResearchProposal
+	for rows.Next() {
+		var rawBody, pid string
+		var seq uint64
+		if err := rows.Scan(&rawBody, &pid, &seq); err != nil {
+			return nil, err
+		}
+		var prop ResearchProposal
+		if err := json.Unmarshal([]byte(rawBody), &prop); err != nil {
+			return nil, err
+		}
+		if prop.ProposalID == "" {
+			prop.ProposalID = pid
+		}
+		if prop.SnapshotSeq == 0 {
+			prop.SnapshotSeq = seq
+		}
+		out = append(out, prop)
+	}
+	return out, rows.Err()
+}

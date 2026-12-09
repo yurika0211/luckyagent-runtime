@@ -116,6 +116,46 @@ func (s *Store) GetRecommendation(ctx context.Context, recommendationID string) 
 	return rec, nil
 }
 
+// ListRecommendations returns recommendations for scopeID (optionally filtered by state).
+func (s *Store) ListRecommendations(ctx context.Context, scopeID, state string) ([]Recommendation, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("behavior: store is required")
+	}
+	query := `
+		SELECT recommendation_id, scope_id, task_id, session_id, result_ref,
+			safe_title, safe_summary, state, evaluated_intent_seq,
+			evaluated_activity_state, policy_version, grant_source, grant_device_id,
+			grant_generation, needs_revalidation, evaluation_count, created_at, updated_at
+		FROM proactive_recommendations WHERE scope_id = ?`
+	args := []any{scopeID}
+	if strings.TrimSpace(state) != "" {
+		query += ` AND state = ?`
+		args = append(args, strings.TrimSpace(state))
+	}
+	query += ` ORDER BY updated_at DESC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Recommendation
+	for rows.Next() {
+		var rec Recommendation
+		var needsReval int
+		if err := rows.Scan(
+			&rec.RecommendationID, &rec.ScopeID, &rec.TaskID, &rec.SessionID, &rec.ResultRef,
+			&rec.SafeTitle, &rec.SafeSummary, &rec.State, &rec.EvaluatedIntentSeq,
+			&rec.EvaluatedActivityState, &rec.PolicyVersion, &rec.GrantSource, &rec.GrantDeviceID,
+			&rec.GrantGeneration, &needsReval, &rec.EvaluationCount, &rec.CreatedAt, &rec.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		rec.NeedsRevalidation = needsReval == 1
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
 // EvaluateRecommendation runs the three recommendation gates (worth sending,
 // intent matches current head, and activity suitable for interruption).
 // Re-evaluation only invokes worthFn when the head intent seq, activity state,

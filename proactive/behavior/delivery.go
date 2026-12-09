@@ -387,3 +387,33 @@ func (s *Store) ReconcileUnknownDelivery(ctx context.Context, scopeID, recommend
 	committed = true
 	return nil
 }
+
+// ListDeviceClaims returns delivery claims for a scope and optional deviceID.
+func (s *Store) ListDeviceClaims(ctx context.Context, scopeID, deviceID string) ([]DeliveryClaim, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("behavior: store is required")
+	}
+	query := `
+		SELECT recommendation_id, scope_id, device_id, claim_token, state, reservation_id, claimed_at, acked_at
+		FROM delivery_claims WHERE scope_id = ?`
+	args := []any{scopeID}
+	if strings.TrimSpace(deviceID) != "" {
+		query += ` AND device_id = ?`
+		args = append(args, strings.TrimSpace(deviceID))
+	}
+	query += ` ORDER BY claimed_at DESC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DeliveryClaim
+	for rows.Next() {
+		var c DeliveryClaim
+		if err := rows.Scan(&c.RecommendationID, &c.ScopeID, &c.DeviceID, &c.ClaimToken, &c.State, &c.ReservationID, &c.ClaimedAt, &c.AckedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
