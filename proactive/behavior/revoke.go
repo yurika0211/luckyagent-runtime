@@ -79,19 +79,40 @@ func (s *Store) GetProactiveTaskBinding(ctx context.Context, taskID string) (Pro
 	return b, nil
 }
 
-// CanResumeSnapshot verifies that a snapshot still exists, has not expired, and
-// belongs to a currently authorized, unpaused grant of the exact same generation.
+// ErrIntentChanged indicates the current head snapshot no longer matches the
+// task's original intent.
+var ErrIntentChanged = errors.New("behavior: head intent changed")
+
+// RequestProactivePause flags an in-flight bound task to pause at its next safe checkpoint.
+func (s *Store) RequestProactivePause(ctx context.Context, taskID string, now time.Time) error {
+	if s == nil || s.db == nil {
+		return errors.New("behavior: store is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE proactive_task_bindings
+		SET pause_requested = 1, updated_at = ?
+		WHERE task_id = ? AND state != ?`, utc(now), taskID, TaskBindingCompleted)
+	return err
+}
+
+// CanResumeSnapshot verifies that a snapshot still exists, has not expired,
+// belongs to a currently authorized unpaused grant of the exact same generation,
+// AND still matches the current valid head snapshot (either same seq or matching
+// intent fingerprint).
 func (s *Store) CanResumeSnapshot(ctx context.Context, scopeID string, snapshotSeq uint64, now time.Time) (bool, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	var source, deviceID string
+	var source, deviceID, body string
 	var grantGen uint64
 	var validUntil time.Time
 	err := s.db.QueryRowContext(ctx, `
-		SELECT source, device_id, grant_generation, valid_until
+		SELECT source, device_id, grant_generation, valid_until, body
 		FROM intent_snapshots WHERE scope_id = ? AND seq = ?`,
-		scopeID, snapshotSeq).Scan(&source, &deviceID, &grantGen, scanTime(&validUntil))
+		scopeID, snapshotSeq).Scan(&source, &deviceID, &grantGen, scanTime(&validUntil), &body)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -113,7 +134,115 @@ func (s *Store) CanResumeSnapshot(ctx context.Context, scopeID string, snapshotS
 	if err != nil {
 		return false, err
 	}
-	return true, nil
+
+	// Verify current head snapshot is valid and matches this snapshot's intent.
+	var headSeq uint64
+	var headValidUntil time.Time
+	var headBody string
+	headErr := s.db.QueryRowContext(ctx, `
+		SELECT h.seq, s.valid_until, s.body
+		FROM intent_snapshot_head AS h
+		JOIN intent_snapshots AS s ON s.snapshot_id = h.snapshot_id
+		WHERE h.scope_id = ?`, scopeID).Scan(&headSeq, scanTime(&headValidUntil), &headBody)
+	if errors.Is(headErr, sql.ErrNoRows) || !headValidUntil.After(now) {
+		return false, ErrIntentChanged
+	}
+	if headErr != nil {
+		return false, headErr
+	}
+	if headSeq == snapshotSeq {
+		return true, nil
+	}
+	if intentsShareFingerprint(body, headBody) {
+		return true, nil
+	}
+	return false, ErrIntentChanged
+}
+
+// MatchProposalHead checks whether the current valid, authorized head snapshot
+// contains an intent matching the given proposal's fingerprint, returning the
+// head snapshot sequence if matched.
+func (s *Store) MatchProposalHead(ctx context.Context, scopeID, proposalID string, now time.Time) (bool, uint64, error) {
+	if s == nil || s.db == nil {
+		return false, 0, errors.New("behavior: store is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var fp string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT fingerprint FROM behavior_proposals
+		WHERE scope_id = ? AND proposal_id = ?`, scopeID, proposalID).Scan(&fp)
+	if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(fp) == "" {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+
+	var headSeq uint64
+	var headValidUntil time.Time
+	var source, deviceID, headBody string
+	var grantGen uint64
+	err = s.db.QueryRowContext(ctx, `
+		SELECT h.seq, s.valid_until, s.source, s.device_id, s.grant_generation, s.body
+		FROM intent_snapshot_head AS h
+		JOIN intent_snapshots AS s ON s.snapshot_id = h.snapshot_id
+		WHERE h.scope_id = ?`, scopeID).Scan(&headSeq, scanTime(&headValidUntil), &source, &deviceID, &grantGen, &headBody)
+	if errors.Is(err, sql.ErrNoRows) || !headValidUntil.After(now) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	var liveGen uint64
+	var auth, paused int
+	gErr := s.db.QueryRowContext(ctx, `
+		SELECT generation, authorized, paused FROM behavior_grants
+		WHERE scope_id = ? AND source = ? AND device_id = ?`,
+		scopeID, source, deviceKey(deviceID)).Scan(&liveGen, &auth, &paused)
+	if gErr != nil || auth != 1 || paused != 0 || liveGen != grantGen {
+		return false, 0, nil
+	}
+	intents, err := decodeIntents(headBody)
+	if err != nil {
+		return false, 0, err
+	}
+	for _, intent := range intents {
+		if intent.Unknown {
+			continue
+		}
+		if Fingerprint(intent.Project, intent.Goal, intent.Question) == fp {
+			return true, headSeq, nil
+		}
+	}
+	return false, 0, nil
+}
+
+func intentsShareFingerprint(bodyA, bodyB string) bool {
+	intentsA, errA := decodeIntents(bodyA)
+	intentsB, errB := decodeIntents(bodyB)
+	if errA != nil || errB != nil {
+		return false
+	}
+	fps := make(map[string]bool, len(intentsA))
+	for _, in := range intentsA {
+		if in.Unknown {
+			continue
+		}
+		if fp := Fingerprint(in.Project, in.Goal, in.Question); fp != "" {
+			fps[fp] = true
+		}
+	}
+	for _, in := range intentsB {
+		if in.Unknown {
+			continue
+		}
+		if fps[Fingerprint(in.Project, in.Goal, in.Question)] {
+			return true
+		}
+	}
+	return false
 }
 
 // invalidateForRevokedGrantTx marks in-flight tasks and non-consumed recommendations

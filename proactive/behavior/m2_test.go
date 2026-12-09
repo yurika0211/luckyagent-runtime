@@ -136,7 +136,36 @@ func TestGlobalClaimAckUnknownAndQuotaRace(t *testing.T) {
 	}
 	defer store.Close()
 	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
-	_, gen := seedHeadSnapshot(t, store, now)
+	collector := newCollector(t, store)
+	gen, err := collector.AuthorizeDevice(ctx, "user-1", SourceOwnFocus, "dev-a", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetUpload(ctx, "user-1", true, utc(now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InsertEvent(ctx, BehaviorEvent{
+		EventID: "ev-1", DeviceID: "dev-a", Source: "own_focus", ScopeID: "user-1",
+		GrantGeneration: gen, Summary: "Initial task", ObservedAt: now, ReceivedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b1, err := store.Seal(ctx, "user-1", 1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initModel := &scriptedModel{next: []IntentSnapshot{{
+		SnapshotID: "snap-1", SourceBatchID: b1.BatchID, ScopeID: "user-1",
+		ValidUntil: now.Add(time.Hour), AuthorizationScope: "own_focus",
+		GrantGeneration: gen, Source: "own_focus", DeviceID: "dev-a",
+		Intents: []Intent{{Project: "luckyagent", Goal: "ship m2", Question: "Is delivery ready?", AcceptanceCriteria: []string{"tests pass"}}},
+	}}}
+	if pub, err := store.Publish(ctx, Grant{
+		Generation: gen, UploadEnabled: true,
+		Current: func(string) (uint64, bool, error) { return gen, true, nil },
+	}, initModel, b1, now); err != nil || !pub {
+		t.Fatalf("Publish seq 1: pub=%v err=%v", pub, err)
+	}
 
 	for _, id := range []string{"rec-a", "rec-b"} {
 		if _, err := store.StageRecommendation(ctx, Recommendation{
@@ -242,8 +271,36 @@ func TestRevokeGrantInvalidatesInFlightAndPreservesCompleted(t *testing.T) {
 	}
 	defer store.Close()
 	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
-	_, gen := seedHeadSnapshot(t, store, now)
 	collector := newCollector(t, store)
+	gen, err := collector.AuthorizeDevice(ctx, "user-1", SourceOwnFocus, "dev-a", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetUpload(ctx, "user-1", true, utc(now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InsertEvent(ctx, BehaviorEvent{
+		EventID: "ev-1", DeviceID: "dev-a", Source: "own_focus", ScopeID: "user-1",
+		GrantGeneration: gen, Summary: "Initial task", ObservedAt: now, ReceivedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b1, err := store.Seal(ctx, "user-1", 1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initModel := &scriptedModel{next: []IntentSnapshot{{
+		SnapshotID: "snap-1", SourceBatchID: b1.BatchID, ScopeID: "user-1",
+		ValidUntil: now.Add(time.Hour), AuthorizationScope: "own_focus",
+		GrantGeneration: gen, Source: "own_focus", DeviceID: "dev-a",
+		Intents: []Intent{{Project: "luckyagent", Goal: "ship m2", Question: "Is delivery ready?", AcceptanceCriteria: []string{"tests pass"}}},
+	}}}
+	if pub, err := store.Publish(ctx, Grant{
+		Generation: gen, UploadEnabled: true,
+		Current: func(string) (uint64, bool, error) { return gen, true, nil },
+	}, initModel, b1, now); err != nil || !pub {
+		t.Fatalf("Publish seq 1: pub=%v err=%v", pub, err)
+	}
 
 	if err := store.BindProactiveTask(ctx, ProactiveTaskBinding{
 		TaskID:          "task-inflight",
@@ -318,5 +375,136 @@ func TestRevokeGrantInvalidatesInFlightAndPreservesCompleted(t *testing.T) {
 	}
 	if rec.State != RecStateHeld || !rec.NeedsRevalidation {
 		t.Fatalf("rec after revoke = %+v, want held + NeedsRevalidation", rec)
+	}
+}
+
+func TestCanResumeSnapshotChecksHeadAndMatchProposalHead(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "behavior.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	collector := newCollector(t, store)
+	gen, err := collector.AuthorizeDevice(ctx, "user-1", SourceOwnFocus, "dev-a", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetUpload(ctx, "user-1", true, utc(now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InsertEvent(ctx, BehaviorEvent{
+		EventID: "ev-1", DeviceID: "dev-a", Source: "own_focus", ScopeID: "user-1",
+		GrantGeneration: gen, Summary: "Initial task", ObservedAt: now, ReceivedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b1, err := store.Seal(ctx, "user-1", 1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initModel := &scriptedModel{next: []IntentSnapshot{{
+		SnapshotID: "snap-1", SourceBatchID: b1.BatchID, ScopeID: "user-1",
+		ValidUntil: now.Add(time.Hour), AuthorizationScope: "own_focus",
+		GrantGeneration: gen, Source: "own_focus", DeviceID: "dev-a",
+		Intents: []Intent{{Project: "luckyagent", Goal: "ship m2", Question: "Is delivery ready?", AcceptanceCriteria: []string{"tests pass"}}},
+	}}}
+	if pub, err := store.Publish(ctx, Grant{
+		Generation: gen, UploadEnabled: true,
+		Current: func(string) (uint64, bool, error) { return gen, true, nil },
+	}, initModel, b1, now); err != nil || !pub {
+		t.Fatalf("Publish seq 1: pub=%v err=%v", pub, err)
+	}
+
+	// Record a proposal tied to snapshot seq 1.
+	prop, ok, err := store.OpportunityAt(ctx, "user-1", 1, Intent{
+		Project:            "luckyagent",
+		Goal:               "ship m2",
+		Question:           "Is delivery ready?",
+		AcceptanceCriteria: []string{"tests pass"},
+	}, now)
+	if err != nil || !ok {
+		t.Fatalf("OpportunityAt: ok=%v err=%v", ok, err)
+	}
+
+	// Publish seq 2 with a DIFFERENT intent.
+	if _, err := store.InsertEvent(ctx, BehaviorEvent{
+		EventID: "ev-2", DeviceID: "dev-a", Source: "own_focus", ScopeID: "user-1",
+		GrantGeneration: gen, Summary: "Switched to unrelated task", ObservedAt: now.Add(time.Minute), ReceivedAt: now.Add(time.Minute), ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b2, err := store.Seal(ctx, "user-1", 1, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherModel := &scriptedModel{next: []IntentSnapshot{{
+		SnapshotID: "snap-2", SourceBatchID: b2.BatchID, ScopeID: "user-1",
+		ValidUntil: now.Add(time.Hour), AuthorizationScope: "own_focus",
+		GrantGeneration: gen, Source: "own_focus", DeviceID: "dev-a",
+		Intents: []Intent{{Project: "other", Goal: "unrelated", Question: "other?", AcceptanceCriteria: []string{"ok"}}},
+	}}}
+	if pub, err := store.Publish(ctx, Grant{
+		Generation: gen, UploadEnabled: true,
+		Current: func(string) (uint64, bool, error) { return gen, true, nil },
+	}, otherModel, b2, now.Add(time.Minute)); err != nil || !pub {
+		t.Fatalf("Publish seq 2: pub=%v err=%v", pub, err)
+	}
+
+	// Seq 1 cannot resume while head seq 2 has a different intent.
+	canResume, err := store.CanResumeSnapshot(ctx, "user-1", 1, now.Add(2*time.Minute))
+	if canResume || !errors.Is(err, ErrIntentChanged) {
+		t.Fatalf("CanResumeSnapshot seq 1 under seq 2 = (%v, %v), want (false, ErrIntentChanged)", canResume, err)
+	}
+	if matched, _, err := store.MatchProposalHead(ctx, "user-1", prop.ProposalID, now.Add(2*time.Minute)); err != nil || matched {
+		t.Fatalf("MatchProposalHead should be false under unrelated seq 2, got (%v, %v)", matched, err)
+	}
+
+	// Publish seq 3 matching the original proposal's intent -> MatchProposalHead & CanResumeSnapshot pass.
+	if _, err := store.InsertEvent(ctx, BehaviorEvent{
+		EventID: "ev-3", DeviceID: "dev-a", Source: "own_focus", ScopeID: "user-1",
+		GrantGeneration: gen, Summary: "Back to shipping m2", ObservedAt: now.Add(3*time.Minute), ReceivedAt: now.Add(3*time.Minute), ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b3, err := store.Seal(ctx, "user-1", 1, now.Add(3*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	matchModel := &scriptedModel{next: []IntentSnapshot{{
+		SnapshotID: "snap-3", SourceBatchID: b3.BatchID, ScopeID: "user-1",
+		ValidUntil: now.Add(time.Hour), AuthorizationScope: "own_focus",
+		GrantGeneration: gen, Source: "own_focus", DeviceID: "dev-a",
+		Intents: []Intent{{Project: "luckyagent", Goal: "ship m2", Question: "Is delivery ready?", AcceptanceCriteria: []string{"tests pass"}}},
+	}}}
+	if pub, err := store.Publish(ctx, Grant{
+		Generation: gen, UploadEnabled: true,
+		Current: func(string) (uint64, bool, error) { return gen, true, nil },
+	}, matchModel, b3, now.Add(3*time.Minute)); err != nil || !pub {
+		t.Fatalf("Publish seq 3: pub=%v err=%v", pub, err)
+	}
+
+	matched, headSeq, err := store.MatchProposalHead(ctx, "user-1", prop.ProposalID, now.Add(4*time.Minute))
+	if err != nil || !matched || headSeq != 3 {
+		t.Fatalf("MatchProposalHead under seq 3 = (%v, %d, %v), want (true, 3, nil)", matched, headSeq, err)
+	}
+	canResume, err = store.CanResumeSnapshot(ctx, "user-1", 1, now.Add(4*time.Minute))
+	if err != nil || !canResume {
+		t.Fatalf("CanResumeSnapshot seq 1 under matching seq 3 = (%v, %v), want (true, nil)", canResume, err)
+	}
+}
+
+func TestSanitizeAndRedactSummaryRejectsRawAndSecrets(t *testing.T) {
+	if _, ok := SanitizeAndRedactSummary("raw_stdout: ls -la", 120); ok {
+		t.Fatal("expected raw_stdout marker to be rejected")
+	}
+	if _, ok := SanitizeAndRedactSummary("sk-1234567890abcdef", 120); ok {
+		t.Fatal("expected secret-only summary to be rejected")
+	}
+	clean, ok := SanitizeAndRedactSummary("完成端到端联调检查，建议开启桌面横幅验证。", 120)
+	if !ok || clean == "" {
+		t.Fatalf("expected valid summary accepted, got (%q, %v)", clean, ok)
 	}
 }
