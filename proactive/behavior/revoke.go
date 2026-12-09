@@ -1,0 +1,140 @@
+package behavior
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"time"
+)
+
+const (
+	TaskBindingRunning   = "running"
+	TaskBindingSuspended = "suspended"
+	TaskBindingCompleted = "completed"
+)
+
+// ProactiveTaskBinding tracks a proactive research task's grant lineage so
+// revoking that grant pauses in-flight tasks at the next safe checkpoint
+// without deleting completed research history.
+type ProactiveTaskBinding struct {
+	TaskID            string
+	ScopeID           string
+	ProposalID        string
+	SnapshotSeq       uint64
+	GrantSource       string
+	GrantDeviceID     string
+	GrantGeneration   uint64
+	State             string
+	PauseRequested    bool
+	NeedsRevalidation bool
+	ResultSummary     string
+	UpdatedAt         string
+}
+
+// BindProactiveTask records or updates a task's grant lineage.
+func (s *Store) BindProactiveTask(ctx context.Context, b ProactiveTaskBinding, now time.Time) error {
+	if s == nil || s.db == nil {
+		return errors.New("behavior: store is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if strings.TrimSpace(b.State) == "" {
+		b.State = TaskBindingRunning
+	}
+	b.GrantDeviceID = deviceKey(b.GrantDeviceID)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO proactive_task_bindings (
+			task_id, scope_id, proposal_id, snapshot_seq, grant_source,
+			grant_device_id, grant_generation, state, pause_requested,
+			needs_revalidation, result_summary, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+		ON CONFLICT(task_id) DO UPDATE SET
+			state = excluded.state,
+			result_summary = excluded.result_summary,
+			updated_at = excluded.updated_at`,
+		b.TaskID, b.ScopeID, b.ProposalID, b.SnapshotSeq, b.GrantSource,
+		b.GrantDeviceID, b.GrantGeneration, b.State, b.ResultSummary, utc(now))
+	return err
+}
+
+// GetProactiveTaskBinding fetches a task binding record.
+func (s *Store) GetProactiveTaskBinding(ctx context.Context, taskID string) (ProactiveTaskBinding, error) {
+	var b ProactiveTaskBinding
+	var pauseReq, needsReval int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT task_id, scope_id, proposal_id, snapshot_seq, grant_source,
+			grant_device_id, grant_generation, state, pause_requested,
+			needs_revalidation, result_summary, updated_at
+		FROM proactive_task_bindings WHERE task_id = ?`, taskID).Scan(
+		&b.TaskID, &b.ScopeID, &b.ProposalID, &b.SnapshotSeq, &b.GrantSource,
+		&b.GrantDeviceID, &b.GrantGeneration, &b.State, &pauseReq,
+		&needsReval, &b.ResultSummary, &b.UpdatedAt)
+	if err != nil {
+		return ProactiveTaskBinding{}, err
+	}
+	b.PauseRequested = pauseReq == 1
+	b.NeedsRevalidation = needsReval == 1
+	return b, nil
+}
+
+// CanResumeSnapshot verifies that a snapshot still exists, has not expired, and
+// belongs to a currently authorized, unpaused grant of the exact same generation.
+func (s *Store) CanResumeSnapshot(ctx context.Context, scopeID string, snapshotSeq uint64, now time.Time) (bool, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var source, deviceID string
+	var grantGen uint64
+	var validUntil time.Time
+	err := s.db.QueryRowContext(ctx, `
+		SELECT source, device_id, grant_generation, valid_until
+		FROM intent_snapshots WHERE scope_id = ? AND seq = ?`,
+		scopeID, snapshotSeq).Scan(&source, &deviceID, &grantGen, scanTime(&validUntil))
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !validUntil.After(now) {
+		return false, nil
+	}
+	var liveGen uint64
+	var auth, paused int
+	err = s.db.QueryRowContext(ctx, `
+		SELECT generation, authorized, paused FROM behavior_grants
+		WHERE scope_id = ? AND source = ? AND device_id = ?`,
+		scopeID, source, deviceKey(deviceID)).Scan(&liveGen, &auth, &paused)
+	if errors.Is(err, sql.ErrNoRows) || auth != 1 || paused != 0 || liveGen != grantGen {
+		return false, ErrGrantRevoked{Batch: grantGen, Current: liveGen}
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// invalidateForRevokedGrantTx marks in-flight tasks and non-consumed recommendations
+// tied to an older grant generation as needing revalidation, without deleting
+// completed research history.
+func (s *Store) invalidateForRevokedGrantTx(ctx context.Context, tx *sql.Tx, scopeID, source, deviceID string, newGen uint64, ts string) error {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE proactive_task_bindings
+		SET pause_requested = 1, needs_revalidation = 1, state = ?, updated_at = ?
+		WHERE scope_id = ? AND grant_source = ? AND grant_device_id = ?
+			AND grant_generation < ? AND state != ?`,
+		TaskBindingSuspended, ts, scopeID, source, deviceID, newGen, TaskBindingCompleted); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE proactive_recommendations
+		SET state = ?, needs_revalidation = 1, updated_at = ?
+		WHERE scope_id = ? AND grant_source = ? AND grant_device_id = ?
+			AND grant_generation < ? AND state NOT IN (?, ?)`,
+		RecStateHeld, ts, scopeID, source, deviceID, newGen, RecStateConsumed, RecStateUnreadOnly); err != nil {
+		return err
+	}
+	return nil
+}
