@@ -51,7 +51,13 @@ func (s *Store) BindProactiveTask(ctx context.Context, b ProactiveTaskBinding, n
 			needs_revalidation, result_summary, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
 		ON CONFLICT(task_id) DO UPDATE SET
+			snapshot_seq = excluded.snapshot_seq,
+			grant_source = excluded.grant_source,
+			grant_device_id = excluded.grant_device_id,
+			grant_generation = excluded.grant_generation,
 			state = excluded.state,
+			pause_requested = excluded.pause_requested,
+			needs_revalidation = excluded.needs_revalidation,
 			result_summary = excluded.result_summary,
 			updated_at = excluded.updated_at`,
 		b.TaskID, b.ScopeID, b.ProposalID, b.SnapshotSeq, b.GrantSource,
