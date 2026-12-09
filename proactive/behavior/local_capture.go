@@ -84,6 +84,9 @@ func NewLocalFocusCapturer(
 }
 
 // Step performs one gated sample -> deduplicate -> record cycle.
+// own_focus strictly authorizes LuckyAgent's own window focus only; capturing
+// third-party app identities requires SourceForegroundApp, and third-party
+// window titles require SourceWindowTitle.
 func (c *LocalFocusCapturer) Step(ctx context.Context, now time.Time) (bool, error) {
 	if c == nil || c.collector == nil || c.store == nil || c.provider == nil {
 		return false, nil
@@ -92,11 +95,23 @@ func (c *LocalFocusCapturer) Step(ctx context.Context, now time.Time) (bool, err
 		now = time.Now().UTC()
 	}
 
-	gen, authorized, paused, err := c.store.DeviceGrantState(ctx, c.scopeID, string(c.source), c.deviceID)
+	ownGen, ownAuth, ownPaused, err := c.store.DeviceGrantState(ctx, c.scopeID, string(SourceOwnFocus), c.deviceID)
 	if err != nil {
 		return false, err
 	}
-	if !authorized || paused || gen == 0 {
+	appGen, appAuth, appPaused, err := c.store.DeviceGrantState(ctx, c.scopeID, string(SourceForegroundApp), c.deviceID)
+	if err != nil {
+		return false, err
+	}
+	titleGen, titleAuth, titlePaused, err := c.store.DeviceGrantState(ctx, c.scopeID, string(SourceWindowTitle), c.deviceID)
+	if err != nil {
+		return false, err
+	}
+
+	allowOwn := ownAuth && !ownPaused && ownGen > 0
+	allowApp := appAuth && !appPaused && appGen > 0
+	allowTitle := titleAuth && !titlePaused && titleGen > 0
+	if !allowOwn && !allowApp && !allowTitle {
 		c.mu.Lock()
 		c.lastKey = ""
 		c.mu.Unlock()
@@ -114,7 +129,62 @@ func (c *LocalFocusCapturer) Step(ctx context.Context, now time.Time) (bool, err
 		return false, nil
 	}
 
-	key := fmt.Sprintf("%s|%s|%d", appID, window, gen)
+	// Enforce sensitive-app filter before omitting unauthorized AppID fields.
+	if appID != "" && c.collector.filter != nil && c.collector.filter.SensitiveApps[strings.ToLower(appID)] {
+		key := fmt.Sprintf("drop|%s|%s", strings.ToLower(appID), window)
+		c.mu.Lock()
+		c.lastKey = key
+		c.mu.Unlock()
+		return false, nil
+	}
+
+	var (
+		recordSource SourceKind
+		recordGen    uint64
+		recordAppID  string
+		recordWindow string
+	)
+	if isOwnWindow(appID, window) {
+		switch {
+		case allowOwn:
+			recordSource = SourceOwnFocus
+			recordGen = ownGen
+			recordAppID = appID
+			recordWindow = window
+		case allowTitle && window != "":
+			recordSource = SourceWindowTitle
+			recordGen = titleGen
+			if allowApp {
+				recordAppID = appID
+			}
+			recordWindow = window
+		case allowApp && appID != "":
+			recordSource = SourceForegroundApp
+			recordGen = appGen
+			recordAppID = appID
+		default:
+			return false, nil
+		}
+	} else {
+		// Third-party windows must NEVER be captured under own_focus.
+		switch {
+		case allowTitle && window != "":
+			recordSource = SourceWindowTitle
+			recordGen = titleGen
+			if allowApp {
+				recordAppID = appID
+			}
+			recordWindow = window
+		case allowApp && appID != "":
+			recordSource = SourceForegroundApp
+			recordGen = appGen
+			recordAppID = appID
+		default:
+			return false, nil
+		}
+	}
+
+	key := fmt.Sprintf("%s|%s|%s|%d", recordSource, recordAppID, recordWindow, recordGen)
 	c.mu.Lock()
 	unchanged := c.lastKey == key
 	c.mu.Unlock()
@@ -122,16 +192,16 @@ func (c *LocalFocusCapturer) Step(ctx context.Context, now time.Time) (bool, err
 		return false, nil
 	}
 
-	summary := formatFocusSummary(appID, window)
+	summary := formatFocusSummary(recordAppID, recordWindow)
 	recorded, err := c.collector.Record(ctx, Observation{
 		EventID:         uuid.NewString(),
 		DeviceID:        c.deviceID,
-		Source:          c.source,
-		AppID:           appID,
-		Window:          window,
+		Source:          recordSource,
+		AppID:           recordAppID,
+		Window:          recordWindow,
 		ScopeID:         c.scopeID,
 		Summary:         summary,
-		GrantGeneration: gen,
+		GrantGeneration: recordGen,
 		ObservedAt:      now,
 	}, now)
 	if err != nil {
@@ -150,6 +220,15 @@ func (c *LocalFocusCapturer) Step(ctx context.Context, now time.Time) (bool, err
 		c.mu.Unlock()
 	}
 	return recorded, nil
+}
+
+func isOwnWindow(appID, window string) bool {
+	app := strings.ToLower(strings.TrimSpace(appID))
+	if app != "" {
+		return app == "luckyagent" || app == "lucky-agent" || app == "luckyagent-desktop" || app == "lh" || strings.HasPrefix(app, "luckyagent")
+	}
+	win := strings.ToLower(strings.TrimSpace(window))
+	return win == "luckyagent" || strings.HasPrefix(win, "luckyagent")
 }
 
 // Run polls at the configured interval until ctx is cancelled.

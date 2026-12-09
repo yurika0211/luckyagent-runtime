@@ -30,6 +30,59 @@ func (p *stubFocusProvider) ActiveWindow(context.Context) (FocusSample, bool, er
 	return p.samples[i], true, nil
 }
 
+func TestLocalFocusCapturerOwnFocusScopeBoundary(t *testing.T) {
+	store, err := Open(t.TempDir() + "/behavior.db")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	collector, err := NewCollector(store, &Filter{
+		SensitiveApps: map[string]bool{"keepassxc": true},
+	}, nil, time.Hour)
+	if err != nil {
+		t.Fatalf("NewCollector: %v", err)
+	}
+
+	provider := &stubFocusProvider{
+		samples: []FocusSample{
+			{AppID: "code", Window: "secret-repo/main.go"},       // third-party -> MUST NOT be captured under own_focus
+			{AppID: "firefox", Window: "LuckyAgent PR #66"},       // third-party -> MUST NOT be captured under own_focus
+			{AppID: "luckyagent-desktop", Window: "Chat"},         // own window -> MUST be captured under own_focus
+		},
+	}
+
+	cap := NewLocalFocusCapturer(collector, store, provider, LocalCaptureConfig{
+		ScopeID:  "user-1",
+		DeviceID: "local",
+		Interval: 10 * time.Millisecond,
+	})
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := collector.AuthorizeDevice(ctx, "user-1", SourceOwnFocus, "local", now); err != nil {
+		t.Fatalf("AuthorizeDevice own_focus: %v", err)
+	}
+
+	if ok, err := cap.Step(ctx, now.Add(time.Second)); err != nil || ok {
+		t.Fatalf("third-party code window under own_focus = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := cap.Step(ctx, now.Add(2*time.Second)); err != nil || ok {
+		t.Fatalf("third-party firefox window under own_focus = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := cap.Step(ctx, now.Add(3*time.Second)); err != nil || !ok {
+		t.Fatalf("own window under own_focus = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	batch, err := store.Seal(ctx, "user-1", 1, now.Add(4*time.Second))
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if len(batch.EventIDs) != 1 || batch.Source != string(SourceOwnFocus) {
+		t.Fatalf("expected 1 own_focus event, got %+v", batch)
+	}
+}
+
 func TestLocalFocusCapturerGatingDedupAndFilter(t *testing.T) {
 	store, err := Open(t.TempDir() + "/behavior.db")
 	if err != nil {
@@ -56,7 +109,6 @@ func TestLocalFocusCapturerGatingDedupAndFilter(t *testing.T) {
 	cap := NewLocalFocusCapturer(collector, store, provider, LocalCaptureConfig{
 		ScopeID:  "user-1",
 		DeviceID: "local",
-		Source:   SourceOwnFocus,
 		Interval: 10 * time.Millisecond,
 	})
 
@@ -72,9 +124,12 @@ func TestLocalFocusCapturerGatingDedupAndFilter(t *testing.T) {
 		t.Fatalf("provider called %d times while unauthorized", provider.calls)
 	}
 
-	// 2. Authorize -> first sample recorded, duplicate skipped, sensitive dropped, next recorded.
-	if _, err := collector.AuthorizeDevice(ctx, "user-1", SourceOwnFocus, "local", now); err != nil {
-		t.Fatalf("AuthorizeDevice: %v", err)
+	// 2. Authorize foreground_app + window_title -> third-party apps allowed, sensitive dropped, dedup applied.
+	if _, err := collector.AuthorizeDevice(ctx, "user-1", SourceForegroundApp, "local", now); err != nil {
+		t.Fatalf("AuthorizeDevice foreground_app: %v", err)
+	}
+	if _, err := collector.AuthorizeDevice(ctx, "user-1", SourceWindowTitle, "local", now); err != nil {
+		t.Fatalf("AuthorizeDevice window_title: %v", err)
 	}
 	if ok, err := cap.Step(ctx, now.Add(time.Second)); err != nil || !ok {
 		t.Fatalf("first Step = (%v, %v), want (true, nil)", ok, err)
@@ -89,9 +144,12 @@ func TestLocalFocusCapturerGatingDedupAndFilter(t *testing.T) {
 		t.Fatalf("fourth Step = (%v, %v), want (true, nil)", ok, err)
 	}
 
-	// 3. Pause -> stops sampling.
-	if _, _, err := collector.PauseDevice(ctx, "user-1", SourceOwnFocus, "local", now.Add(5*time.Second)); err != nil {
-		t.Fatalf("PauseDevice: %v", err)
+	// 3. Pause both sources -> stops sampling.
+	if _, _, err := collector.PauseDevice(ctx, "user-1", SourceForegroundApp, "local", now.Add(5*time.Second)); err != nil {
+		t.Fatalf("PauseDevice foreground_app: %v", err)
+	}
+	if _, _, err := collector.PauseDevice(ctx, "user-1", SourceWindowTitle, "local", now.Add(5*time.Second)); err != nil {
+		t.Fatalf("PauseDevice window_title: %v", err)
 	}
 	callsBeforePause := provider.calls
 	if ok, err := cap.Step(ctx, now.Add(6*time.Second)); err != nil || ok {
@@ -111,6 +169,45 @@ func TestLocalFocusCapturerGatingDedupAndFilter(t *testing.T) {
 	}
 }
 
+func TestLocalFocusCapturerForegroundAppWithoutWindowTitle(t *testing.T) {
+	store, err := Open(t.TempDir() + "/behavior.db")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	collector, err := NewCollector(store, &Filter{}, nil, time.Hour)
+	if err != nil {
+		t.Fatalf("NewCollector: %v", err)
+	}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := collector.AuthorizeDevice(ctx, "user-1", SourceForegroundApp, "local", now); err != nil {
+		t.Fatalf("AuthorizeDevice: %v", err)
+	}
+
+	provider := &stubFocusProvider{
+		samples: []FocusSample{{AppID: "code", Window: "PRIVATE-TITLE.txt"}},
+	}
+	cap := NewLocalFocusCapturer(collector, store, provider, LocalCaptureConfig{
+		ScopeID:  "user-1",
+		DeviceID: "local",
+	})
+
+	if ok, err := cap.Step(ctx, now.Add(time.Second)); err != nil || !ok {
+		t.Fatalf("Step = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	var storedSource, storedSummary string
+	err = store.db.QueryRowContext(ctx, `SELECT source, summary FROM behavior_events ORDER BY rowid DESC LIMIT 1`).Scan(&storedSource, &storedSummary)
+	if err != nil {
+		t.Fatalf("query event: %v", err)
+	}
+	if storedSource != string(SourceForegroundApp) || storedSummary != "Active app code" {
+		t.Fatalf("window title leaked without grant: source=%q summary=%q", storedSource, storedSummary)
+	}
+}
+
 func TestLocalFocusCapturerRunCancelRace(t *testing.T) {
 	store, err := Open(t.TempDir() + "/behavior.db")
 	if err != nil {
@@ -127,7 +224,7 @@ func TestLocalFocusCapturerRunCancelRace(t *testing.T) {
 		t.Fatalf("AuthorizeDevice: %v", err)
 	}
 	provider := &stubFocusProvider{
-		samples: []FocusSample{{AppID: "terminal", Window: "bash"}},
+		samples: []FocusSample{{AppID: "luckyagent", Window: "Main"}},
 	}
 	cap := NewLocalFocusCapturer(collector, store, provider, LocalCaptureConfig{
 		ScopeID:  "user-1",

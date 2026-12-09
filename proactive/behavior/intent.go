@@ -382,11 +382,11 @@ func (s *Store) LatestSnapshot(ctx context.Context, scopeID string, now time.Tim
 	var body string
 	err = s.db.QueryRowContext(ctx, `
 		SELECT snapshot_id, seq, source_batch_id, scope_id, body, observed_until,
-			valid_until, authorization_scope, grant_generation
+			valid_until, authorization_scope, grant_generation, source, device_id
 		FROM intent_snapshots WHERE snapshot_id = ?`, snapshotID).Scan(
 		&snap.SnapshotID, &snap.Seq, &snap.SourceBatchID, &snap.ScopeID, &body,
 		scanTime(&snap.ObservedUntil), scanTime(&snap.ValidUntil),
-		&snap.AuthorizationScope, &snap.GrantGeneration)
+		&snap.AuthorizationScope, &snap.GrantGeneration, &snap.Source, &snap.DeviceID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return IntentSnapshot{}, false, fmt.Errorf("behavior: head %s has no snapshot row", snapshotID)
 	}
