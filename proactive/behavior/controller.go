@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -62,6 +63,9 @@ type Controller struct {
 }
 
 func (c *Controller) note(err error) {
+	if err != nil {
+		slog.Warn("behavior controller publish error", "scope_id", c.scopeID, "error", err.Error())
+	}
 	c.mu.Lock()
 	c.lastErr = err
 	c.mu.Unlock()
@@ -857,11 +861,12 @@ func parseModelContent(content string, valid time.Duration, observed time.Time) 
 		Evidence           json.RawMessage `json:"evidence"`
 		EvidenceIDs        json.RawMessage `json:"evidence_ids"`
 		AcceptanceCriteria json.RawMessage `json:"acceptance_criteria"`
-		Unknown            bool            `json:"unknown"`
+		Unknown            json.RawMessage `json:"unknown"`
 	}
 	if err := json.Unmarshal([]byte(content[start:end+1]), &wire); err != nil {
 		return IntentSnapshot{}, err
 	}
+	unknownFlag := parseUnknownFlag(wire.Unknown)
 	evidence := stringOrList(wire.Evidence)
 	evidenceIDs := stringOrList(wire.EvidenceIDs)
 	acceptance := stringOrList(wire.AcceptanceCriteria)
@@ -878,9 +883,26 @@ func parseModelContent(content string, valid time.Duration, observed time.Time) 
 		Intents: []Intent{{
 			Project: wire.Project, Goal: wire.Goal, Question: wire.Question,
 			Confidence: wire.Confidence, Evidence: evidence, EvidenceIDs: evidenceIDs,
-			AcceptanceCriteria: acceptance, Unknown: wire.Unknown,
+			AcceptanceCriteria: acceptance, Unknown: unknownFlag,
 			Action: wire.Action, ExpectedValue: wire.ExpectedValue,
 			Title: wire.Title, Message: wire.Message, Reason: wire.Reason,
 		}},
 	}, nil
+}
+
+func parseUnknownFlag(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return false
+	}
+	var b bool
+	if err := json.Unmarshal(raw, &b); err == nil {
+		return b
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		s = strings.ToLower(strings.TrimSpace(s))
+		return s == "true" || s == "yes"
+	}
+	return false
 }
