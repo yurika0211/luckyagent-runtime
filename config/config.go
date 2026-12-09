@@ -569,6 +569,11 @@ type BehaviorConfig struct {
 	// Token is the bearer the desktop sends. It is not the model API key.
 	// Empty refuses every ingress request.
 	Token string `json:"token,omitempty"`
+	// LocalCapture enables optional in-runtime OS active-window sampling when a
+	// graphical session is available and own_focus is authorized.
+	LocalCapture bool `json:"local_capture,omitempty"`
+	// CaptureIntervalSeconds sets the sampling cadence for LocalCapture (default 5s).
+	CaptureIntervalSeconds *int `json:"capture_interval_seconds,omitempty"`
 }
 
 // ProactiveConfig controls the proactive state estimator and gate. It is
