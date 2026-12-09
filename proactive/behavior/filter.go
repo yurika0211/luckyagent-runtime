@@ -73,6 +73,56 @@ func RedactContext(text string) (string, bool) {
 	return cleaned, true
 }
 
+// SanitizeAndRedactSummary removes raw tool/shell artifacts, redacts secrets,
+// and returns (cleanSummary, true) only when the summary is safe to persist as
+// a user-facing recommendation summary.
+func SanitizeAndRedactSummary(raw string, maxRunes int) (string, bool) {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return "", false
+	}
+	lower := strings.ToLower(cleaned)
+	for _, rawMarker := range []string{"tool_output:", "raw_stdout:", "raw_stderr:", "traceback (most recent", "goroutine ", "exit status "} {
+		if strings.Contains(lower, rawMarker) {
+			return "", false
+		}
+	}
+	// Strip shell prompt / path-heavy log lines.
+	var kept []string
+	for _, line := range strings.Split(cleaned, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "$ ") || strings.HasPrefix(trimmed, "+ ") {
+			continue
+		}
+		redacted, ok := RedactContext(trimmed)
+		if !ok {
+			return "", false
+		}
+		kept = append(kept, redacted)
+	}
+	if len(kept) == 0 {
+		return "", false
+	}
+	joined := strings.Join(strings.Fields(strings.Join(kept, " ")), " ")
+	if matchesSecret(cleaned) || matchesSecret(joined) || strings.Trim(joined, " []") == "redacted" {
+		return "", false
+	}
+	if maxRunes > 0 {
+		runes := []rune(joined)
+		if len(runes) > maxRunes {
+			if maxRunes <= 3 {
+				joined = string(runes[:maxRunes])
+			} else {
+				joined = string(runes[:maxRunes-3]) + "..."
+			}
+		}
+	}
+	return joined, true
+}
+
 // Accept reports whether the event may be stored. The second result is the
 // drop reason when it may not.
 func (f *Filter) Accept(event BehaviorEvent) (bool, DropReason) {
