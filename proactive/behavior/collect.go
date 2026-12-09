@@ -156,6 +156,9 @@ func (c *Collector) RevokeDevice(ctx context.Context, scopeID string, kind Sourc
 		scopeID, string(kind), deviceKey(deviceID), next); err != nil {
 		return 0, err
 	}
+	if err := c.store.invalidateForRevokedGrantTx(ctx, tx, scopeID, string(kind), deviceKey(deviceID), next, utc(now)); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
