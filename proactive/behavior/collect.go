@@ -19,6 +19,17 @@ const (
 	SourceOwnFocus      SourceKind = "own_focus"
 )
 
+// IsSupportedSource reports whether kind is a known, independently grantable
+// behavior source.
+func IsSupportedSource(kind SourceKind) bool {
+	switch kind {
+	case SourceOwnFocus, SourceForegroundApp, SourceWindowTitle:
+		return true
+	default:
+		return false
+	}
+}
+
 // SourceStatus is what the wizard shows for one source.
 type SourceStatus struct {
 	Kind       SourceKind
@@ -54,7 +65,11 @@ type Observation struct {
 	Window          string
 	Summary         string
 	ScopeID         string
+	ActivityState   string
 	ObservedAt      time.Time
+	StartedAt       time.Time
+	EndedAt         time.Time
+	DurationSec     int64
 	GrantGeneration uint64
 }
 
@@ -175,11 +190,35 @@ func (c *Collector) Record(ctx context.Context, obs Observation, now time.Time) 
 	if c.filter == nil {
 		return false, fmt.Errorf("behavior: filter is required")
 	}
+	started := obs.StartedAt
+	if started.IsZero() {
+		started = obs.ObservedAt
+	}
+	if started.IsZero() {
+		started = now
+	}
+	ended := obs.EndedAt
+	if ended.IsZero() {
+		ended = started
+		if obs.DurationSec > 0 {
+			ended = started.Add(time.Duration(obs.DurationSec) * time.Second)
+		}
+	}
+	dur := obs.DurationSec
+	if dur <= 0 && !ended.Before(started) {
+		dur = int64(ended.Sub(started).Seconds())
+	}
+	actState := strings.TrimSpace(obs.ActivityState)
+	if actState == "" {
+		actState = ActivityActive
+	}
 	event := BehaviorEvent{
 		EventID: obs.EventID, DeviceID: deviceKey(obs.DeviceID), Source: string(obs.Source),
 		AppID: obs.AppID, Window: obs.Window, ScopeID: obs.ScopeID, Summary: obs.Summary,
+		ActivityState:   actState,
 		GrantGeneration: obs.GrantGeneration,
-		ObservedAt:      obs.ObservedAt, ReceivedAt: now, ExpiresAt: now.Add(c.ttl),
+		ObservedAt:      obs.ObservedAt, StartedAt: started, EndedAt: ended, DurationSec: dur,
+		ReceivedAt: now, ExpiresAt: now.Add(c.ttl),
 	}
 	if ok, reason := c.filter.Accept(event); !ok {
 		return false, DropError{Reason: reason}

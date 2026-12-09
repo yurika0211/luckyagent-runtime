@@ -26,8 +26,14 @@ type Intent struct {
 	Question           string
 	Confidence         float64
 	Evidence           []string
+	EvidenceIDs        []string
 	AcceptanceCriteria []string
 	Unknown            bool
+	Action             string
+	ExpectedValue      float64
+	Title              string
+	Message            string
+	Reason             string
 }
 
 // IntentSnapshot is immutable. Seq comes from the sealed batch, not from the
@@ -120,7 +126,25 @@ func (s *Store) Publish(ctx context.Context, grant Grant, model Model, batch Beh
 	if err != nil {
 		return false, err
 	}
-	if batch.GrantGeneration != before.generation {
+	if grant.Current != nil {
+		if batch.GrantGeneration != before.generation {
+			return false, ErrGrantRevoked{Batch: batch.GrantGeneration, Current: before.generation}
+		}
+	} else if batch.Source != "" || batch.DeviceID != "" {
+		ok, liveGen, gErr := s.verifyBatchGrantsActive(ctx, batch.ScopeID, batch.BatchID, batch.Source, batch.DeviceID, batch.GrantGeneration)
+		if gErr != nil {
+			return false, gErr
+		}
+		if !ok {
+			return false, ErrGrantRevoked{Batch: batch.GrantGeneration, Current: liveGen}
+		}
+		before.upload = grant.UploadEnabled
+		if live, uErr := s.UploadEnabled(ctx, batch.ScopeID); uErr == nil {
+			before.upload = live
+		} else {
+			return false, uErr
+		}
+	} else if batch.GrantGeneration != before.generation {
 		return false, ErrGrantRevoked{Batch: batch.GrantGeneration, Current: before.generation}
 	}
 	if !before.upload {
@@ -163,7 +187,37 @@ func (s *Store) Publish(ctx context.Context, grant Grant, model Model, batch Beh
 			UPDATE behavior_batches SET state = ? WHERE batch_id = ? AND state = ?`,
 			BatchSealed, batch.BatchID, BatchProcessing)
 	}
-	if after.generation != batch.GrantGeneration || !after.upload {
+	if grant.Current != nil {
+		if after.generation != batch.GrantGeneration || !after.upload {
+			release()
+			if after.generation != batch.GrantGeneration {
+				return false, ErrGrantRevoked{Batch: batch.GrantGeneration, Current: after.generation}
+			}
+			return false, ErrUploadDisabled{}
+		}
+	} else if batch.Source != "" || batch.DeviceID != "" {
+		ok, liveGen, gErr := s.verifyBatchGrantsActive(ctx, batch.ScopeID, batch.BatchID, batch.Source, batch.DeviceID, batch.GrantGeneration)
+		uploadOn := false
+		var uErr error
+		if gErr == nil {
+			uploadOn, uErr = s.UploadEnabled(ctx, batch.ScopeID)
+		}
+		if gErr != nil || uErr != nil || !ok || !uploadOn {
+			release()
+			if gErr != nil {
+				return false, gErr
+			}
+			if uErr != nil {
+				return false, uErr
+			}
+			if !ok {
+				return false, ErrGrantRevoked{Batch: batch.GrantGeneration, Current: liveGen}
+			}
+			return false, ErrUploadDisabled{}
+		}
+		after.generation = batch.GrantGeneration
+		after.upload = uploadOn
+	} else if after.generation != batch.GrantGeneration || !after.upload {
 		release()
 		if after.generation != batch.GrantGeneration {
 			return false, ErrGrantRevoked{Batch: batch.GrantGeneration, Current: after.generation}
@@ -273,30 +327,51 @@ func (s *Store) casPublish(ctx context.Context, snap IntentSnapshot, batch Behav
 		stored.GrantGeneration != batch.GrantGeneration {
 		return false, ErrGrantRevoked{Batch: batch.GrantGeneration, Current: stored.GrantGeneration}
 	}
-	var live uint64
-	var authorized, paused int
-	err = tx.QueryRowContext(ctx, `
-		SELECT generation, authorized, paused FROM behavior_grants
-		WHERE scope_id = ? AND source = ? AND device_id = ?`,
-		stored.ScopeID, stored.Source, deviceKey(stored.DeviceID)).Scan(&live, &authorized, &paused)
-	if errors.Is(err, sql.ErrNoRows) || live != stored.GrantGeneration || authorized != 1 || paused != 0 {
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if stored.Source != "mixed" {
+		var live uint64
+		var authorized, paused int
+		err = tx.QueryRowContext(ctx, `
+			SELECT generation, authorized, paused FROM behavior_grants
+			WHERE scope_id = ? AND source = ? AND device_id = ?`,
+			stored.ScopeID, stored.Source, deviceKey(stored.DeviceID)).Scan(&live, &authorized, &paused)
+		if errors.Is(err, sql.ErrNoRows) || live != stored.GrantGeneration || authorized != 1 || paused != 0 {
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return false, err
+			}
+			return false, ErrGrantRevoked{Batch: stored.GrantGeneration, Current: live}
+		}
+		if !after.upload {
+			return false, ErrUploadDisabled{}
+		}
+		var members int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM behavior_events
+			WHERE batch_id = ? AND scope_id = ? AND device_id = ? AND source = ? AND grant_generation = ?`,
+			stored.BatchID, stored.ScopeID, stored.DeviceID, stored.Source, stored.GrantGeneration).Scan(&members); err != nil {
 			return false, err
 		}
-		return false, ErrGrantRevoked{Batch: stored.GrantGeneration, Current: live}
-	}
-	if !after.upload {
-		return false, ErrUploadDisabled{}
-	}
-	var members int
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM behavior_events
-		WHERE batch_id = ? AND scope_id = ? AND device_id = ? AND source = ? AND grant_generation = ?`,
-		stored.BatchID, stored.ScopeID, stored.DeviceID, stored.Source, stored.GrantGeneration).Scan(&members); err != nil {
-		return false, err
-	}
-	if members != len(batch.EventIDs) {
-		return false, fmt.Errorf("behavior: batch %s events no longer match its grant", stored.BatchID)
+		if members != len(batch.EventIDs) {
+			return false, fmt.Errorf("behavior: batch %s events no longer match its grant", stored.BatchID)
+		}
+	} else {
+		if !after.upload {
+			return false, ErrUploadDisabled{}
+		}
+		var activeMembers int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM behavior_batch_events AS bbe
+			JOIN behavior_events AS e
+			  ON e.scope_id = bbe.scope_id AND e.event_id = bbe.event_id
+			JOIN behavior_grants AS g
+			  ON g.scope_id = e.scope_id AND g.source = e.source AND g.device_id = e.device_id
+			 AND g.authorized = 1 AND g.paused = 0 AND g.generation = e.grant_generation
+			WHERE bbe.batch_id = ? AND e.scope_id = ?`,
+			stored.BatchID, stored.ScopeID).Scan(&activeMembers); err != nil {
+			return false, err
+		}
+		if activeMembers != len(batch.EventIDs) {
+			return false, ErrGrantRevoked{Batch: stored.GrantGeneration, Current: 0}
+		}
 	}
 
 	var current sql.NullInt64

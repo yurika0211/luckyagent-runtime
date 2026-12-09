@@ -79,14 +79,23 @@ func (s *Store) migrate() error {
 			}
 		}
 	}
-	var appID int
-	if err := s.db.QueryRow(`
-		SELECT COUNT(*) FROM pragma_table_info('behavior_events') WHERE name = 'app_id'`).Scan(&appID); err != nil {
-		return err
-	}
-	if appID == 0 {
-		if _, err := s.db.Exec(`ALTER TABLE behavior_events ADD COLUMN app_id TEXT NOT NULL DEFAULT ''`); err != nil {
+	for _, column := range []struct{ name, decl string }{
+		{"app_id", "TEXT NOT NULL DEFAULT ''"},
+		{"started_at", "TEXT NOT NULL DEFAULT ''"},
+		{"ended_at", "TEXT NOT NULL DEFAULT ''"},
+		{"duration_sec", "INTEGER NOT NULL DEFAULT 0"},
+		{"activity_state", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		var present int
+		if err := s.db.QueryRow(`
+			SELECT COUNT(*) FROM pragma_table_info('behavior_events') WHERE name = ?`, column.name).Scan(&present); err != nil {
 			return err
+		}
+		if present == 0 {
+			stmt := fmt.Sprintf(`ALTER TABLE behavior_events ADD COLUMN %s %s`, column.name, column.decl)
+			if _, err := s.db.Exec(stmt); err != nil {
+				return err
+			}
 		}
 	}
 	var validUntil int
@@ -167,7 +176,11 @@ func (s *Store) migrate() error {
 				grant_generation INTEGER NOT NULL,
 				scope_id TEXT NOT NULL,
 				summary TEXT NOT NULL,
+				activity_state TEXT NOT NULL DEFAULT '',
 				observed_at TEXT NOT NULL,
+				started_at TEXT NOT NULL DEFAULT '',
+				ended_at TEXT NOT NULL DEFAULT '',
+				duration_sec INTEGER NOT NULL DEFAULT 0,
 				received_at TEXT NOT NULL,
 				expires_at TEXT NOT NULL,
 				batch_id TEXT,
@@ -175,9 +188,11 @@ func (s *Store) migrate() error {
 			);
 			INSERT INTO behavior_events_v2 (
 				event_id, device_id, source, app_id, grant_generation, scope_id, summary,
-				observed_at, received_at, expires_at, batch_id
+				activity_state, observed_at, started_at, ended_at, duration_sec,
+				received_at, expires_at, batch_id
 			) SELECT event_id, device_id, source, app_id, grant_generation, scope_id, summary,
-				observed_at, received_at, expires_at, batch_id FROM behavior_events;
+				activity_state, observed_at, started_at, ended_at, duration_sec,
+				received_at, expires_at, batch_id FROM behavior_events;
 			DROP TABLE behavior_events;
 			ALTER TABLE behavior_events_v2 RENAME TO behavior_events;
 			CREATE INDEX IF NOT EXISTS behavior_events_open
@@ -244,7 +259,11 @@ func (s *Store) init() error {
 			grant_generation INTEGER NOT NULL,
 			scope_id TEXT NOT NULL,
 			summary TEXT NOT NULL,
+			activity_state TEXT NOT NULL DEFAULT '',
 			observed_at TEXT NOT NULL,
+			started_at TEXT NOT NULL DEFAULT '',
+			ended_at TEXT NOT NULL DEFAULT '',
+			duration_sec INTEGER NOT NULL DEFAULT 0,
 			received_at TEXT NOT NULL,
 			expires_at TEXT NOT NULL,
 			batch_id TEXT,
@@ -387,6 +406,24 @@ func (s *Store) init() error {
 			result_summary TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS behavior_decisions (
+			decision_id TEXT PRIMARY KEY,
+			scope_id TEXT NOT NULL,
+			snapshot_seq INTEGER NOT NULL,
+			action TEXT NOT NULL,
+			evidence_ids TEXT NOT NULL DEFAULT '[]',
+			confidence REAL NOT NULL DEFAULT 0,
+			expected_value REAL NOT NULL DEFAULT 0,
+			title TEXT NOT NULL DEFAULT '',
+			message TEXT NOT NULL DEFAULT '',
+			project TEXT NOT NULL DEFAULT '',
+			goal TEXT NOT NULL DEFAULT '',
+			question TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			budget_tokens INTEGER NOT NULL DEFAULT 0,
+			expires_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);
 	`)
 	return err
 }
@@ -405,11 +442,30 @@ func (s *Store) InsertEvent(ctx context.Context, event BehaviorEvent) (bool, err
 func insertEvent(ctx context.Context, exec interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }, event BehaviorEvent) (bool, error) {
+	started := event.StartedAt
+	if started.IsZero() {
+		started = event.ObservedAt
+	}
+	ended := event.EndedAt
+	if ended.IsZero() {
+		ended = started
+		if event.DurationSec > 0 {
+			ended = started.Add(time.Duration(event.DurationSec) * time.Second)
+		}
+	}
+	dur := event.DurationSec
+	if dur <= 0 && !ended.Before(started) {
+		dur = int64(ended.Sub(started).Seconds())
+	}
+	actState := strings.TrimSpace(event.ActivityState)
+	if actState == "" {
+		actState = ActivityActive
+	}
 	res, err := exec.ExecContext(ctx, `
 		INSERT INTO behavior_events (
 			event_id, device_id, source, app_id, grant_generation, scope_id, summary,
-			observed_at, received_at, expires_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			activity_state, observed_at, started_at, ended_at, duration_sec, received_at, expires_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(scope_id, event_id) DO NOTHING`,
 		event.EventID,
 		event.DeviceID,
@@ -418,7 +474,11 @@ func insertEvent(ctx context.Context, exec interface {
 		event.GrantGeneration,
 		event.ScopeID,
 		event.Summary,
+		actState,
 		utc(event.ObservedAt),
+		utc(started),
+		utc(ended),
+		dur,
 		utc(event.ReceivedAt),
 		utc(event.ExpiresAt),
 	)
@@ -427,6 +487,85 @@ func insertEvent(ctx context.Context, exec interface {
 	}
 	n, err := res.RowsAffected()
 	return n == 1, err
+}
+
+// ExtendEventEpisode updates the ended_at, duration_sec, activity_state, and
+// expires_at of an unsealed event episode if its device grant is still active
+// at grantGeneration. Returns false if the grant changed, paused, or the event
+// was already sealed or dropped.
+func (s *Store) ExtendEventEpisode(
+	ctx context.Context,
+	scopeID, eventID, source, deviceID string,
+	grantGeneration uint64,
+	endedAt, newExpiresAt time.Time,
+	activityState string,
+) (bool, error) {
+	if s == nil || s.db == nil || strings.TrimSpace(eventID) == "" || grantGeneration == 0 {
+		return false, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var gen uint64
+	var auth, paused int
+	err = tx.QueryRowContext(ctx, `
+		SELECT generation, authorized, paused FROM behavior_grants
+		WHERE scope_id = ? AND source = ? AND device_id = ?`,
+		scopeID, source, deviceKey(deviceID)).Scan(&gen, &auth, &paused)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (auth != 1 || paused != 0 || gen != grantGeneration)) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	var startedRaw, oldExpiresRaw string
+	err = tx.QueryRowContext(ctx, `
+		SELECT COALESCE(NULLIF(started_at, ''), observed_at), expires_at
+		FROM behavior_events
+		WHERE scope_id = ? AND event_id = ? AND batch_id IS NULL AND grant_generation = ?`,
+		scopeID, eventID, grantGeneration).Scan(&startedRaw, &oldExpiresRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	startedAt, err := time.Parse(time.RFC3339Nano, startedRaw)
+	if err != nil {
+		startedAt = endedAt
+	}
+	dur := int64(0)
+	if !endedAt.Before(startedAt) {
+		dur = int64(endedAt.Sub(startedAt).Seconds())
+	}
+	expStr := oldExpiresRaw
+	if !newExpiresAt.IsZero() {
+		expStr = utc(newExpiresAt)
+	}
+	state := strings.TrimSpace(activityState)
+	if state == "" {
+		state = ActivityForegroundDwell
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE behavior_events
+		SET ended_at = ?, duration_sec = ?, activity_state = ?, expires_at = ?
+		WHERE scope_id = ? AND event_id = ? AND batch_id IS NULL AND grant_generation = ?`,
+		utc(endedAt), dur, state, expStr, scopeID, eventID, grantGeneration)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // InsertAuthorized reads the device grant and inserts the event in one
@@ -469,6 +608,263 @@ func (s *Store) InsertAuthorized(ctx context.Context, event BehaviorEvent) (bool
 		return false, err
 	}
 	return true, nil
+}
+
+// SealPolicy configures episode-aware sealing across authorized sources.
+type SealPolicy struct {
+	BatchSize    int
+	MaxWindow    time.Duration
+	MinActiveSec int64
+	CrossSource  bool
+}
+
+// GrantLineage identifies one source grant that contributed to a batch.
+type GrantLineage struct {
+	Source          string
+	DeviceID        string
+	GrantGeneration uint64
+}
+
+// SealWithPolicy seals open unexpired events according to policy. When
+// CrossSource is false it delegates to Seal. When CrossSource is true it
+// aggregates open authorized events across sources on the same device and
+// seals either when BatchSize is reached or when MaxWindow has elapsed with
+// meaningful activity (>= MinActiveSec or >= 2 episodes).
+func (s *Store) SealWithPolicy(ctx context.Context, scopeID string, policy SealPolicy, now time.Time) (BehaviorBatch, error) {
+	if !policy.CrossSource {
+		return s.Seal(ctx, scopeID, policy.BatchSize, now)
+	}
+	scopeID = strings.TrimSpace(scopeID)
+	if scopeID == "" {
+		return BehaviorBatch{}, fmt.Errorf("behavior: scope_id is required")
+	}
+	if policy.BatchSize <= 0 {
+		return BehaviorBatch{}, fmt.Errorf("behavior: batch size must be positive")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		DELETE FROM behavior_events
+		WHERE scope_id = ? AND batch_id IS NULL AND expires_at <= ?`,
+		scopeID, utc(now)); err != nil {
+		return BehaviorBatch{}, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return BehaviorBatch{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type openRow struct {
+		id       string
+		device   string
+		source   string
+		gen      uint64
+		started  time.Time
+		durSec   int64
+		observed time.Time
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT e.event_id, e.device_id, e.source, e.grant_generation,
+			COALESCE(NULLIF(e.started_at, ''), e.observed_at),
+			e.duration_sec, e.observed_at
+		FROM behavior_events AS e
+		JOIN behavior_grants AS g
+		  ON g.scope_id = e.scope_id
+		 AND g.source = e.source
+		 AND g.device_id = e.device_id
+		 AND g.authorized = 1
+		 AND g.paused = 0
+		 AND g.generation = e.grant_generation
+		WHERE e.scope_id = ? AND e.batch_id IS NULL AND e.expires_at > ?
+		ORDER BY COALESCE(NULLIF(e.started_at, ''), e.observed_at) ASC, e.event_id ASC`,
+		scopeID, utc(now))
+	if err != nil {
+		return BehaviorBatch{}, err
+	}
+	byDevice := make(map[string][]openRow)
+	var deviceOrder []string
+	for rows.Next() {
+		var r openRow
+		var startedRaw, obsRaw string
+		if err := rows.Scan(&r.id, &r.device, &r.source, &r.gen, &startedRaw, &r.durSec, &obsRaw); err != nil {
+			_ = rows.Close()
+			return BehaviorBatch{}, err
+		}
+		if t, perr := time.Parse(time.RFC3339Nano, startedRaw); perr == nil {
+			r.started = t.UTC()
+		}
+		if t, perr := time.Parse(time.RFC3339Nano, obsRaw); perr == nil {
+			r.observed = t.UTC()
+		}
+		if r.started.IsZero() {
+			r.started = r.observed
+		}
+		if _, ok := byDevice[r.device]; !ok {
+			deviceOrder = append(deviceOrder, r.device)
+		}
+		byDevice[r.device] = append(byDevice[r.device], r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return BehaviorBatch{}, err
+	}
+	_ = rows.Close()
+
+	var chosenDevice string
+	var chosenRows []openRow
+	maxPending := 0
+	for _, dev := range deviceOrder {
+		list := byDevice[dev]
+		if len(list) > maxPending {
+			maxPending = len(list)
+		}
+		if len(list) >= policy.BatchSize {
+			chosenDevice = dev
+			chosenRows = list[:policy.BatchSize]
+			break
+		}
+		if policy.MaxWindow > 0 && len(list) > 0 {
+			earliest := list[0].started
+			var totalDur int64
+			for _, item := range list {
+				totalDur += item.durSec
+			}
+			if !earliest.IsZero() && now.Sub(earliest) >= policy.MaxWindow && (totalDur >= policy.MinActiveSec || len(list) >= 2) {
+				chosenDevice = dev
+				chosenRows = list
+				break
+			}
+		}
+	}
+	if len(chosenRows) == 0 {
+		return BehaviorBatch{}, ErrNotEnoughEvents{Have: maxPending, Need: policy.BatchSize}
+	}
+
+	batchSource := chosenRows[0].source
+	batchGen := chosenRows[0].gen
+	ids := make([]string, 0, len(chosenRows))
+	for _, item := range chosenRows {
+		ids = append(ids, item.id)
+		if item.source != batchSource {
+			batchSource = "mixed"
+		}
+		if item.gen > batchGen {
+			batchGen = item.gen
+		}
+	}
+
+	var seq uint64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(seq), 0) + 1 FROM behavior_batches WHERE scope_id = ?`,
+		scopeID).Scan(&seq); err != nil {
+		return BehaviorBatch{}, err
+	}
+	batch := BehaviorBatch{
+		BatchID:         uuid.NewString(),
+		Seq:             seq,
+		ScopeID:         scopeID,
+		DeviceID:        chosenDevice,
+		Source:          batchSource,
+		State:           BatchSealed,
+		EventIDs:        ids,
+		GrantGeneration: batchGen,
+		SealedAt:        now.UTC(),
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO behavior_batches (batch_id, seq, scope_id, device_id, source, state, grant_generation, sealed_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		batch.BatchID, batch.Seq, batch.ScopeID, batch.DeviceID, batch.Source, batch.State, batch.GrantGeneration, utc(batch.SealedAt)); err != nil {
+		return BehaviorBatch{}, err
+	}
+	for i, id := range ids {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO behavior_batch_events (batch_id, scope_id, event_id, position)
+			VALUES (?, ?, ?, ?)`, batch.BatchID, scopeID, id, i); err != nil {
+			return BehaviorBatch{}, err
+		}
+		res, err := tx.ExecContext(ctx, `
+			UPDATE behavior_events SET batch_id = ?
+			WHERE scope_id = ? AND event_id = ? AND batch_id IS NULL`, batch.BatchID, scopeID, id)
+		if err != nil {
+			return BehaviorBatch{}, err
+		}
+		changed, err := res.RowsAffected()
+		if err != nil || changed != 1 {
+			return BehaviorBatch{}, fmt.Errorf("behavior: event %s was sealed concurrently", id)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return BehaviorBatch{}, err
+	}
+	return batch, nil
+}
+
+// BatchEpisodes loads all ActivityEpisodes belonging to batchID in timeline order.
+func (s *Store) BatchEpisodes(ctx context.Context, batchID string) ([]ActivityEpisode, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT e.event_id, e.device_id, e.source, e.app_id, e.grant_generation,
+			e.scope_id, e.summary, e.activity_state, e.observed_at,
+			COALESCE(NULLIF(e.started_at, ''), e.observed_at),
+			COALESCE(NULLIF(e.ended_at, ''), COALESCE(NULLIF(e.started_at, ''), e.observed_at)),
+			e.duration_sec
+		FROM behavior_batch_events AS bbe
+		JOIN behavior_events AS e
+		  ON e.scope_id = bbe.scope_id AND e.event_id = bbe.event_id
+		WHERE bbe.batch_id = ?
+		ORDER BY bbe.position ASC`, batchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var episodes []ActivityEpisode
+	for rows.Next() {
+		var ev BehaviorEvent
+		var obsRaw, startRaw, endRaw string
+		if err := rows.Scan(
+			&ev.EventID, &ev.DeviceID, &ev.Source, &ev.AppID, &ev.GrantGeneration,
+			&ev.ScopeID, &ev.Summary, &ev.ActivityState, &obsRaw, &startRaw, &endRaw, &ev.DurationSec,
+		); err != nil {
+			return nil, err
+		}
+		if t, perr := time.Parse(time.RFC3339Nano, obsRaw); perr == nil {
+			ev.ObservedAt = t.UTC()
+		}
+		if t, perr := time.Parse(time.RFC3339Nano, startRaw); perr == nil {
+			ev.StartedAt = t.UTC()
+		}
+		if t, perr := time.Parse(time.RFC3339Nano, endRaw); perr == nil {
+			ev.EndedAt = t.UTC()
+		}
+		episodes = append(episodes, ev.ToEpisode())
+	}
+	return episodes, rows.Err()
+}
+
+// BatchGrantLineages returns the distinct source grants that contributed events
+// to batchID.
+func (s *Store) BatchGrantLineages(ctx context.Context, batchID string) ([]GrantLineage, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT e.source, e.device_id, e.grant_generation
+		FROM behavior_batch_events AS bbe
+		JOIN behavior_events AS e
+		  ON e.scope_id = bbe.scope_id AND e.event_id = bbe.event_id
+		WHERE bbe.batch_id = ?`, batchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []GrantLineage
+	for rows.Next() {
+		var g GrantLineage
+		if err := rows.Scan(&g.Source, &g.DeviceID, &g.GrantGeneration); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
 }
 
 // Seal takes the oldest N unexpired, unsealed events in scope and writes one

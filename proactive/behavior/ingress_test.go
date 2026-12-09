@@ -256,6 +256,53 @@ func TestIngressDuplicateLookupIsScoped(t *testing.T) {
 	}
 }
 
+func TestIngressIndependentGrantsAndOwnFocusScope(t *testing.T) {
+	store, err := Open(t.TempDir() + "/behavior.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	collector, err := NewCollector(store, &Filter{}, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(&Ingress{Collector: collector, Store: store, ScopeID: "scope-ind", Token: "tok"})
+	defer srv.Close()
+
+	// 1. Authorize foreground_app independently from own_focus
+	fgGrantRaw := postJSON(t, srv.URL+"/behavior/grant", "tok", `{"source":"foreground_app","device_id":"desk","confirm":true}`)
+	var fgGrant struct {
+		Generation uint64 `json:"generation"`
+		Authorized bool   `json:"authorized"`
+	}
+	if err := json.Unmarshal(fgGrantRaw, &fgGrant); err != nil || !fgGrant.Authorized || fgGrant.Generation == 0 {
+		t.Fatalf("foreground_app grant failed: %s", fgGrantRaw)
+	}
+
+	// 2. own_focus must still reject third-party app windows even if own_focus is authorized
+	ownGrantRaw := postJSON(t, srv.URL+"/behavior/grant", "tok", `{"source":"own_focus","device_id":"desk","confirm":true}`)
+	var ownGrant struct {
+		Generation uint64 `json:"generation"`
+	}
+	_ = json.Unmarshal(ownGrantRaw, &ownGrant)
+	leakResp := postJSON(t, srv.URL+"/behavior/events", "tok", `{"event_id":"e-leak","device_id":"desk","source":"own_focus","app_id":"zed","window":"secret.go","summary":"Active window zed","grant_generation":`+itoa(ownGrant.Generation)+`}`)
+	if !bytes.Contains(leakResp, []byte(`"own_focus_scope_violation"`)) {
+		t.Fatalf("expected own_focus_scope_violation, got %s", leakResp)
+	}
+
+	// 3. foreground_app accepts zed episode with started_at / ended_at / duration_sec
+	okResp := postJSON(t, srv.URL+"/behavior/events", "tok", `{"event_id":"e-zed","device_id":"desk","source":"foreground_app","app_id":"zed","summary":"Active app zed","activity_state":"foreground_dwell","duration_sec":120,"grant_generation":`+itoa(fgGrant.Generation)+`}`)
+	if !bytes.Contains(okResp, []byte(`"inserted":true`)) {
+		t.Fatalf("expected foreground_app episode inserted, got %s", okResp)
+	}
+
+	// 4. grant/status?source=all reports independent states
+	allStatus := postJSON(t, srv.URL+"/behavior/grant/status?source=all&device_id=desk", "tok", `{}`)
+	if !bytes.Contains(allStatus, []byte(`"foreground_app"`)) || !bytes.Contains(allStatus, []byte(`"window_title"`)) {
+		t.Fatalf("expected all sources in status, got %s", allStatus)
+	}
+}
+
 func postJSON(t *testing.T, url, token, body string) []byte {
 	t.Helper()
 	var last error

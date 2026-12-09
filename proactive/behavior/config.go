@@ -18,6 +18,8 @@ type Settings struct {
 	TaskValidity             *time.Duration `json:"task_validity,omitempty"`
 	DailyTokenLimit          *int           `json:"daily_token_limit,omitempty"`
 	BackgroundMaxConcurrency *int           `json:"background_max_concurrency,omitempty"`
+	MaxBatchWindow           *time.Duration `json:"max_batch_window,omitempty"`
+	MinActiveSec             *int64         `json:"min_active_sec,omitempty"`
 }
 
 // Validate reports every missing required field when Enabled is true. When
@@ -69,6 +71,8 @@ func SettingsFromJSON(raw []byte) (Settings, error) {
 		TaskValidity             *int64 `json:"task_validity_seconds"`
 		DailyTokenLimit          *int   `json:"daily_token_limit"`
 		BackgroundMaxConcurrency *int   `json:"background_max_concurrency"`
+		MaxBatchWindow           *int64 `json:"max_batch_window_seconds"`
+		MinActiveSec             *int64 `json:"min_active_seconds"`
 	}
 	if len(raw) == 0 {
 		return Settings{}, nil
@@ -81,6 +85,11 @@ func SettingsFromJSON(raw []byte) (Settings, error) {
 		BatchSize:                wire.BatchSize,
 		DailyTokenLimit:          wire.DailyTokenLimit,
 		BackgroundMaxConcurrency: wire.BackgroundMaxConcurrency,
+		MinActiveSec:             wire.MinActiveSec,
+	}
+	if wire.MaxBatchWindow != nil {
+		d := time.Duration(*wire.MaxBatchWindow) * time.Second
+		settings.MaxBatchWindow = &d
 	}
 	if wire.EventTTL != nil {
 		ttl := time.Duration(*wire.EventTTL) * time.Second

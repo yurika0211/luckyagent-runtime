@@ -416,3 +416,113 @@ func isSingleSealLoser(err error) bool {
 	}
 	return false
 }
+
+func TestSealWithPolicyCrossSourceAndTimeWindow(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(t.TempDir() + "/behavior.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	col, err := NewCollector(store, &Filter{}, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genApp, err := col.AuthorizeDevice(ctx, "user-1", SourceForegroundApp, "desk", t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genTitle, err := col.AuthorizeDevice(ctx, "user-1", SourceWindowTitle, "desk", t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	policy := SealPolicy{
+		BatchSize:    5,
+		MaxWindow:    5 * time.Minute,
+		MinActiveSec: 30,
+		CrossSource:  true,
+	}
+	// Empty buffer must NOT seal even after MaxWindow.
+	if _, err := store.SealWithPolicy(ctx, "user-1", policy, t0.Add(10*time.Minute)); !errors.Is(err, ErrNotEnoughEvents{Have: 0, Need: 5}) {
+		t.Fatalf("empty buffer expected ErrNotEnoughEvents, got %v", err)
+	}
+
+	// Insert 1 foreground_app episode (Zed, 60s) and 1 window_title episode (Obsidian, 30s).
+	if ok, err := col.Record(ctx, Observation{
+		EventID: "ep-zed", DeviceID: "desk", Source: SourceForegroundApp, AppID: "zed",
+		Summary: "Active app zed", ActivityState: ActivityForegroundDwell,
+		StartedAt: t0, EndedAt: t0.Add(60 * time.Second), DurationSec: 60,
+		ScopeID: "user-1", GrantGeneration: genApp, ObservedAt: t0,
+	}, t0); err != nil || !ok {
+		t.Fatalf("record zed: ok=%v err=%v", ok, err)
+	}
+	if ok, err := col.Record(ctx, Observation{
+		EventID: "ep-obs", DeviceID: "desk", Source: SourceWindowTitle, AppID: "obsidian", Window: "notes.md",
+		Summary: "Active window obsidian: notes.md", ActivityState: ActivityActive,
+		StartedAt: t0.Add(2 * time.Minute), EndedAt: t0.Add(150 * time.Second), DurationSec: 30,
+		ScopeID: "user-1", GrantGeneration: genTitle, ObservedAt: t0.Add(2 * time.Minute),
+	}, t0.Add(2*time.Minute)); err != nil || !ok {
+		t.Fatalf("record obsidian: ok=%v err=%v", ok, err)
+	}
+
+	// Before MaxWindow: only 2 < 5 events -> should not seal yet.
+	if _, err := store.SealWithPolicy(ctx, "user-1", policy, t0.Add(3*time.Minute)); err == nil {
+		t.Fatal("expected not to seal before MaxWindow when < BatchSize")
+	}
+
+	// After MaxWindow with 90s >= 30s MinActiveSec: seals cross-source batch!
+	batch, err := store.SealWithPolicy(ctx, "user-1", policy, t0.Add(6*time.Minute))
+	if err != nil {
+		t.Fatalf("SealWithPolicy after MaxWindow: %v", err)
+	}
+	if batch.Source != "mixed" || len(batch.EventIDs) != 2 {
+		t.Fatalf("unexpected mixed batch: %+v", batch)
+	}
+	episodes, err := store.BatchEpisodes(ctx, batch.BatchID)
+	if err != nil || len(episodes) != 2 {
+		t.Fatalf("BatchEpisodes: len=%d err=%v", len(episodes), err)
+	}
+	if episodes[0].EvidenceID != "ep-zed" || episodes[0].DurationSec != 60 || episodes[1].EvidenceID != "ep-obs" {
+		t.Fatalf("unexpected episode timeline: %+v", episodes)
+	}
+
+	// Publish snapshot for the mixed batch and verify revoking ONLY window_title invalidates it.
+	if err := store.SetUpload(ctx, "user-1", true, utc(t0.Add(6*time.Minute))); err != nil {
+		t.Fatalf("SetUpload: %v", err)
+	}
+	fakeModel := fakePublishModel{
+		snap: IntentSnapshot{
+			SnapshotID:    "snap-mixed",
+			ObservedUntil: t0.Add(6 * time.Minute),
+			ValidUntil:    t0.Add(time.Hour),
+			Intents: []Intent{{
+				Project: "p", Goal: "g", Question: "q", Confidence: 0.9,
+			}},
+		},
+	}
+	published, err := store.Publish(ctx, Grant{Now: func() time.Time { return t0.Add(6 * time.Minute) }}, fakeModel, batch, t0.Add(6*time.Minute))
+	if err != nil || !published {
+		t.Fatalf("Publish: published=%v err=%v", published, err)
+	}
+	if ok, err := store.CanResumeSnapshot(ctx, "user-1", batch.Seq, t0.Add(7*time.Minute)); err != nil || !ok {
+		t.Fatalf("expected CanResumeSnapshot true before revoke, got ok=%v err=%v", ok, err)
+	}
+	if _, err := col.RevokeDevice(ctx, "user-1", SourceWindowTitle, "desk", t0.Add(8*time.Minute)); err != nil {
+		t.Fatalf("RevokeDevice window_title: %v", err)
+	}
+	var rev ErrGrantRevoked
+	if ok, err := store.CanResumeSnapshot(ctx, "user-1", batch.Seq, t0.Add(8*time.Minute)); ok || !errors.As(err, &rev) {
+		t.Fatalf("expected ErrGrantRevoked after revoking contributing source, got ok=%v err=%v", ok, err)
+	}
+}
+
+type fakePublishModel struct {
+	snap IntentSnapshot
+}
+
+func (f fakePublishModel) Recognize(_ context.Context, _ BehaviorBatch) (IntentSnapshot, error) {
+	return f.snap, nil
+}

@@ -240,3 +240,88 @@ func TestLocalFocusCapturerRunCancelRace(t *testing.T) {
 		t.Fatal("expected Run to sample at least once")
 	}
 }
+
+func TestLocalFocusCapturerActivityEpisodeDwellAndSwitch(t *testing.T) {
+	store, err := Open(t.TempDir() + "/behavior.db")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	collector, err := NewCollector(store, &Filter{}, nil, time.Hour)
+	if err != nil {
+		t.Fatalf("NewCollector: %v", err)
+	}
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	if _, err := collector.AuthorizeDevice(context.Background(), "user-1", SourceForegroundApp, "local", t0); err != nil {
+		t.Fatalf("AuthorizeDevice: %v", err)
+	}
+	if _, err := collector.AuthorizeDevice(context.Background(), "user-1", SourceWindowTitle, "local", t0); err != nil {
+		t.Fatalf("AuthorizeDevice title: %v", err)
+	}
+
+	provider := &stubFocusProvider{
+		samples: []FocusSample{
+			{AppID: "zed", Window: "main.go"},
+			{AppID: "zed", Window: "main.go"},
+			{AppID: "zed", Window: "main.go"},
+			{AppID: "firefox", Window: "Video Stream"},
+		},
+	}
+	cap := NewLocalFocusCapturer(collector, store, provider, LocalCaptureConfig{
+		ScopeID:  "user-1",
+		DeviceID: "local",
+		Interval: 5 * time.Second,
+	})
+
+	// t0: starts Zed episode
+	ok, err := cap.Step(context.Background(), t0)
+	if err != nil || !ok {
+		t.Fatalf("step 0: ok=%v err=%v", ok, err)
+	}
+	// t0+12s: dwelling on Zed updates duration without creating a duplicate row
+	ok, err = cap.Step(context.Background(), t0.Add(12*time.Second))
+	if err != nil || ok {
+		t.Fatalf("step 1 dwell should not create new row: ok=%v err=%v", ok, err)
+	}
+	// t0+20s: still dwelling
+	ok, err = cap.Step(context.Background(), t0.Add(20*time.Second))
+	if err != nil || ok {
+		t.Fatalf("step 2 dwell: ok=%v err=%v", ok, err)
+	}
+	// t0+25s: switches to firefox -> finalizes Zed at 25s and starts firefox
+	ok, err = cap.Step(context.Background(), t0.Add(25*time.Second))
+	if err != nil || !ok {
+		t.Fatalf("step 3 switch: ok=%v err=%v", ok, err)
+	}
+
+	rows, err := store.db.Query(`
+		SELECT app_id, activity_state, duration_sec FROM behavior_events
+		WHERE scope_id = 'user-1' ORDER BY started_at ASC`)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer rows.Close()
+	type rec struct {
+		app   string
+		state string
+		dur   int64
+	}
+	var got []rec
+	for rows.Next() {
+		var r rec
+		if err := rows.Scan(&r.app, &r.state, &r.dur); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 episodes (no fake dwell duplicates), got %d: %+v", len(got), got)
+	}
+	if got[0].app != "zed" || got[0].state != ActivityForegroundDwell || got[0].dur != 25 {
+		t.Fatalf("unexpected zed episode: %+v", got[0])
+	}
+	if got[1].app != "firefox" || got[1].state != ActivityActive || got[1].dur != 0 {
+		t.Fatalf("unexpected firefox episode: %+v", got[1])
+	}
+}

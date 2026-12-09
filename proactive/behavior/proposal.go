@@ -17,6 +17,7 @@ import (
 type ResearchProposal struct {
 	ProposalID        string
 	Fingerprint       string
+	Mode              string
 	Project           string
 	Goal              string
 	Question          string
@@ -68,15 +69,15 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 			_ = tx.Rollback()
 		}
 	}()
-	var snapshotID, source, deviceID string
+	var snapshotID, sourceBatchID, source, deviceID string
 	var grantGeneration uint64
 	var validUntil time.Time
 	err = tx.QueryRowContext(ctx, `
-		SELECT s.snapshot_id, s.valid_until, s.source, s.device_id, s.grant_generation
+		SELECT s.snapshot_id, s.valid_until, s.source_batch_id, s.source, s.device_id, s.grant_generation
 		FROM intent_snapshot_head AS h
 		JOIN intent_snapshots AS s ON s.snapshot_id = h.snapshot_id
 		WHERE h.scope_id = ? AND h.seq = ?`, scopeID, seq).Scan(
-		&snapshotID, scanTime(&validUntil), &source, &deviceID, &grantGeneration)
+		&snapshotID, scanTime(&validUntil), &sourceBatchID, &source, &deviceID, &grantGeneration)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ResearchProposal{Outcome: OutcomeNotHead}, false, nil
 	}
@@ -86,25 +87,47 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	if err != nil {
 		return ResearchProposal{}, false, err
 	}
-	var live uint64
-	var authorized, paused int
-	err = tx.QueryRowContext(ctx, `
-		SELECT generation, authorized, paused FROM behavior_grants
-		WHERE scope_id = ? AND source = ? AND device_id = ?`,
-		scopeID, source, deviceKey(deviceID)).Scan(&live, &authorized, &paused)
-	if errors.Is(err, sql.ErrNoRows) || authorized != 1 || paused != 0 || live != grantGeneration {
-		return ResearchProposal{Outcome: OutcomeUnauthorized}, false, nil
-	}
-	if err != nil {
-		return ResearchProposal{}, false, err
+	if source != "mixed" {
+		var live uint64
+		var authorized, paused int
+		err = tx.QueryRowContext(ctx, `
+			SELECT generation, authorized, paused FROM behavior_grants
+			WHERE scope_id = ? AND source = ? AND device_id = ?`,
+			scopeID, source, deviceKey(deviceID)).Scan(&live, &authorized, &paused)
+		if errors.Is(err, sql.ErrNoRows) || authorized != 1 || paused != 0 || live != grantGeneration {
+			return ResearchProposal{Outcome: OutcomeUnauthorized}, false, nil
+		}
+		if err != nil {
+			return ResearchProposal{}, false, err
+		}
+	} else {
+		var totalMembers, activeMembers int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*), COUNT(CASE WHEN g.authorized = 1 AND g.paused = 0 AND g.generation = e.grant_generation THEN 1 END)
+			FROM behavior_batch_events AS bbe
+			JOIN behavior_events AS e ON e.scope_id = bbe.scope_id AND e.event_id = bbe.event_id
+			LEFT JOIN behavior_grants AS g
+			  ON g.scope_id = e.scope_id AND g.source = e.source AND g.device_id = e.device_id
+			WHERE bbe.batch_id = ? AND e.scope_id = ?`,
+			sourceBatchID, scopeID).Scan(&totalMembers, &activeMembers); err != nil {
+			return ResearchProposal{}, false, err
+		}
+		if totalMembers == 0 || activeMembers != totalMembers {
+			return ResearchProposal{Outcome: OutcomeUnauthorized}, false, nil
+		}
 	}
 	if intent.Unknown || strings.TrimSpace(intent.Question) == "" || len(intent.Acceptance()) == 0 {
 		return ResearchProposal{Outcome: OutcomeNotActionable}, false, nil
+	}
+	mode := strings.ToLower(strings.TrimSpace(intent.Action))
+	if mode != ActionInvestigate {
+		mode = ActionResearch
 	}
 	fingerprint := Fingerprint(intent.Project, intent.Goal, intent.Question)
 	proposal := ResearchProposal{
 		ProposalID:     fingerprint + ":" + itoa(seq),
 		Fingerprint:    fingerprint,
+		Mode:           mode,
 		Project:        normalizeText(intent.Project),
 		Goal:           normalizeText(intent.Goal),
 		Question:       normalizeText(intent.Question),

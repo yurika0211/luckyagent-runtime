@@ -11,7 +11,21 @@ import (
 	"github.com/google/uuid"
 )
 
-const defaultLocalCaptureInterval = 5 * time.Second
+const (
+	defaultLocalCaptureInterval = 5 * time.Second
+	defaultEpisodeFlushInterval = 10 * time.Second
+	defaultMaxEpisodeDuration   = 15 * time.Minute
+)
+
+type activeEpisode struct {
+	key           string
+	eventID       string
+	source        SourceKind
+	grantGen      uint64
+	startedAt     time.Time
+	lastSeenAt    time.Time
+	lastFlushedAt time.Time
+}
 
 // FocusSample describes the user's current foreground application window.
 type FocusSample struct {
@@ -47,6 +61,7 @@ type LocalFocusCapturer struct {
 
 	mu      sync.Mutex
 	lastKey string
+	active  *activeEpisode
 }
 
 // NewLocalFocusCapturer constructs a LocalFocusCapturer with safe defaults.
@@ -112,6 +127,7 @@ func (c *LocalFocusCapturer) Step(ctx context.Context, now time.Time) (bool, err
 	allowApp := appAuth && !appPaused && appGen > 0
 	allowTitle := titleAuth && !titlePaused && titleGen > 0
 	if !allowOwn && !allowApp && !allowTitle {
+		c.finalizeActive(ctx, now)
 		c.mu.Lock()
 		c.lastKey = ""
 		c.mu.Unlock()
@@ -131,6 +147,7 @@ func (c *LocalFocusCapturer) Step(ctx context.Context, now time.Time) (bool, err
 
 	// Enforce sensitive-app filter before omitting unauthorized AppID fields.
 	if appID != "" && c.collector.filter != nil && c.collector.filter.SensitiveApps[strings.ToLower(appID)] {
+		c.finalizeActive(ctx, now)
 		key := fmt.Sprintf("drop|%s|%s", strings.ToLower(appID), window)
 		c.mu.Lock()
 		c.lastKey = key
@@ -187,28 +204,72 @@ func (c *LocalFocusCapturer) Step(ctx context.Context, now time.Time) (bool, err
 	key := fmt.Sprintf("%s|%s|%s|%d", recordSource, recordAppID, recordWindow, recordGen)
 	c.mu.Lock()
 	unchanged := c.lastKey == key
-	c.mu.Unlock()
-	if unchanged {
+	cur := c.active
+	if unchanged && cur != nil && cur.key == key {
+		cur.lastSeenAt = now
+		overCap := now.Sub(cur.startedAt) >= defaultMaxEpisodeDuration
+		needFlush := !overCap && now.Sub(cur.lastFlushedAt) >= defaultEpisodeFlushInterval
+		epCopy := *cur
+		c.mu.Unlock()
+		if needFlush {
+			exp := time.Time{}
+			if c.collector.ttl > 0 {
+				exp = now.Add(c.collector.ttl)
+			}
+			extended, extErr := c.store.ExtendEventEpisode(
+				ctx, c.scopeID, epCopy.eventID, string(epCopy.source), c.deviceID, epCopy.grantGen,
+				now, exp, ActivityForegroundDwell,
+			)
+			if extErr == nil && extended {
+				c.mu.Lock()
+				if c.active != nil && c.active.eventID == epCopy.eventID {
+					c.active.lastFlushedAt = now
+				}
+				c.mu.Unlock()
+			} else if extErr == nil && !extended {
+				// Episode was sealed or grant revoked; allow next bounded episode to start.
+				c.mu.Lock()
+				if c.active != nil && c.active.eventID == epCopy.eventID {
+					c.active = nil
+					c.lastKey = ""
+				}
+				c.mu.Unlock()
+			}
+		}
+		if !overCap {
+			return false, nil
+		}
+	} else if unchanged {
+		c.mu.Unlock()
 		return false, nil
+	} else {
+		c.mu.Unlock()
 	}
 
+	c.finalizeActive(ctx, now)
+
+	eventID := uuid.NewString()
 	summary := formatFocusSummary(recordAppID, recordWindow)
 	recorded, err := c.collector.Record(ctx, Observation{
-		EventID:         uuid.NewString(),
+		EventID:         eventID,
 		DeviceID:        c.deviceID,
 		Source:          recordSource,
 		AppID:           recordAppID,
 		Window:          recordWindow,
 		ScopeID:         c.scopeID,
 		Summary:         summary,
+		ActivityState:   ActivityActive,
 		GrantGeneration: recordGen,
 		ObservedAt:      now,
+		StartedAt:       now,
+		EndedAt:         now,
 	}, now)
 	if err != nil {
 		var drop DropError
 		if errors.As(err, &drop) {
 			c.mu.Lock()
 			c.lastKey = key
+			c.active = nil
 			c.mu.Unlock()
 			return false, nil
 		}
@@ -217,9 +278,44 @@ func (c *LocalFocusCapturer) Step(ctx context.Context, now time.Time) (bool, err
 	if recorded {
 		c.mu.Lock()
 		c.lastKey = key
+		c.active = &activeEpisode{
+			key:           key,
+			eventID:       eventID,
+			source:        recordSource,
+			grantGen:      recordGen,
+			startedAt:     now,
+			lastSeenAt:    now,
+			lastFlushedAt: now,
+		}
 		c.mu.Unlock()
 	}
 	return recorded, nil
+}
+
+func (c *LocalFocusCapturer) finalizeActive(ctx context.Context, now time.Time) {
+	c.mu.Lock()
+	cur := c.active
+	c.active = nil
+	c.mu.Unlock()
+	if cur == nil || c.store == nil {
+		return
+	}
+	end := now
+	if end.Before(cur.startedAt) {
+		end = cur.lastSeenAt
+	}
+	state := ActivityActive
+	if end.Sub(cur.startedAt) >= defaultEpisodeFlushInterval {
+		state = ActivityForegroundDwell
+	}
+	exp := time.Time{}
+	if c.collector != nil && c.collector.ttl > 0 {
+		exp = end.Add(c.collector.ttl)
+	}
+	_, _ = c.store.ExtendEventEpisode(
+		ctx, c.scopeID, cur.eventID, string(cur.source), c.deviceID, cur.grantGen,
+		end, exp, state,
+	)
 }
 
 func isOwnWindow(appID, window string) bool {
