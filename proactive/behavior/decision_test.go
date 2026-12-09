@@ -170,4 +170,17 @@ func TestActionDecisionBranchesAndEvidenceValidation(t *testing.T) {
 	}}, []ActivityEpisode{{EvidenceID: "ep-zed"}}, nil) {
 		t.Fatal("expected fabricated evidence_id to be rejected")
 	}
+
+	// 5. Unrecognized non-empty action must fail-closed to no_action
+	for _, bad := range []string{"delete_all", "shell_exec", "invalid", "auto"} {
+		if got := NormalizeAction(bad, false, true); got != ActionNoAction {
+			t.Fatalf("NormalizeAction(%q) = %s, want no_action", bad, got)
+		}
+	}
+	if got := NormalizeAction("", false, true); got != ActionResearch {
+		t.Fatalf("NormalizeAction(empty, hasQuestion=true) = %s, want research", got)
+	}
+	if got := NormalizeAction("", true, true); got != ActionNoAction {
+		t.Fatalf("NormalizeAction(empty, unknown=true) = %s, want no_action", got)
+	}
 }

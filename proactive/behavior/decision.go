@@ -42,8 +42,9 @@ type ActionDecision struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
-// NormalizeAction returns a valid ActionDecision kind. Unknown or legacy empty
-// actions default safely: unknown -> no_action; concrete question -> research.
+// NormalizeAction returns a valid ActionDecision kind. Unrecognized non-empty
+// actions fail-closed to no_action; empty action preserves legacy intent
+// compatibility only when not unknown and a concrete question exists.
 func NormalizeAction(raw string, unknown bool, hasQuestion bool) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case ActionNoAction:
@@ -54,11 +55,13 @@ func NormalizeAction(raw string, unknown bool, hasQuestion bool) string {
 		return ActionInvestigate
 	case ActionResearch:
 		return ActionResearch
-	default:
+	case "":
 		if unknown || !hasQuestion {
 			return ActionNoAction
 		}
 		return ActionResearch
+	default:
+		return ActionNoAction
 	}
 }
 

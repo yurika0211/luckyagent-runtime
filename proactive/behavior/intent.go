@@ -108,6 +108,10 @@ type Grant struct {
 // does not publish a second time. published is true only on the first publish
 // of a newer, unexpired, still-authorized snapshot.
 func (s *Store) Publish(ctx context.Context, grant Grant, model Model, batch BehaviorBatch, now time.Time) (published bool, err error) {
+	if grant.Now == nil && !now.IsZero() {
+		fixed := now.UTC()
+		grant.Now = func() time.Time { return fixed }
+	}
 	if model == nil {
 		return false, fmt.Errorf("behavior: model is required")
 	}
