@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"github.com/yurika0211/luckyagent-runtime/proactive/behavior/winhost"
 )
 
 // DropReason explains why an event never reached the table. A drop does not
@@ -132,7 +134,8 @@ func (f *Filter) Accept(event BehaviorEvent) (bool, DropReason) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	app := strings.ToLower(strings.TrimSpace(event.AppID))
-	if app != "" && f.SensitiveApps[app] {
+	normApp := winhost.NormalizeWindowsAppID(event.AppID)
+	if (app != "" && f.SensitiveApps[app]) || (normApp != "" && f.SensitiveApps[normApp]) {
 		f.stats.DroppedSensitiveApp++
 		return false, DropSensitiveApp
 	}

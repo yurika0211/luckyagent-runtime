@@ -198,6 +198,10 @@ func (c *Controller) SetIngress(ingress *Ingress, addr string) {
 	defer c.mu.Unlock()
 	c.ingress = ingress
 	c.addr = strings.TrimSpace(addr)
+	if c.capturer != nil && c.ingress != nil && c.ingress.StatusProvider == nil {
+		cap := c.capturer
+		c.ingress.StatusProvider = cap.ProviderStatus
+	}
 }
 
 // Addr is the address the ingress actually bound. Empty means it is not listening.
@@ -252,7 +256,30 @@ func (c *Controller) Start(parent context.Context) error {
 func (c *Controller) SetLocalCapturer(cap *LocalFocusCapturer) {
 	c.mu.Lock()
 	c.capturer = cap
+	if c.capturer != nil && c.ingress != nil && c.ingress.StatusProvider == nil {
+		c.ingress.StatusProvider = cap.ProviderStatus
+	}
 	c.mu.Unlock()
+}
+
+// LocalCapturer returns the attached OS active-window sampler, if configured.
+func (c *Controller) LocalCapturer() *LocalFocusCapturer {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.capturer
+}
+
+// WindowsNotifier returns the Windows notification dispatcher exposed by the
+// local focus capturer when running in WSL + Windows host topology.
+func (c *Controller) WindowsNotifier() WindowsNotifier {
+	cap := c.LocalCapturer()
+	if cap == nil {
+		return nil
+	}
+	return cap.WindowsNotifier()
 }
 
 // Stop cancels the loop and waits for it to leave Run.
