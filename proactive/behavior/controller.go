@@ -50,9 +50,10 @@ type Controller struct {
 	// lastOutcome is the latest consume result. It is not the consumed flag.
 	lastOutcome string
 
-	ingress *Ingress
-	addr    string
-	listen  net.Listener
+	ingress  *Ingress
+	addr     string
+	listen   net.Listener
+	capturer *LocalFocusCapturer
 	// inputTokens estimates the prompt. outputLimit is the configured reply
 	// cap. Their sum is reserved before the call. Zero outputLimit refuses
 	// the call instead of reserving one token.
@@ -236,7 +237,18 @@ func (c *Controller) Start(parent context.Context) error {
 		}()
 	}
 	go c.loop(ctx)
+	if c.capturer != nil {
+		go c.capturer.Run(ctx)
+	}
 	return nil
+}
+
+// SetLocalCapturer attaches an optional OS active-window sampler managed with
+// Controller Start/Stop lifecycle.
+func (c *Controller) SetLocalCapturer(cap *LocalFocusCapturer) {
+	c.mu.Lock()
+	c.capturer = cap
+	c.mu.Unlock()
 }
 
 // Stop cancels the loop and waits for it to leave Run.

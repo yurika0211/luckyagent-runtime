@@ -497,6 +497,21 @@ func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig, behavi
 	controller.SetIngress(&behavior.Ingress{
 		Collector: collector, Store: store, ScopeID: scopeID, Token: behaviorToken(behaviorCfg),
 	}, addr)
+	if behaviorCfg.LocalCapture {
+		interval := 5 * time.Second
+		if behaviorCfg.CaptureIntervalSeconds != nil && *behaviorCfg.CaptureIntervalSeconds > 0 {
+			interval = time.Duration(*behaviorCfg.CaptureIntervalSeconds) * time.Second
+		}
+		controller.SetLocalCapturer(behavior.NewLocalFocusCapturer(
+			collector,
+			store,
+			behavior.NewOSFocusProvider(),
+			behavior.LocalCaptureConfig{
+				ScopeID:  scopeID,
+				Interval: interval,
+			},
+		))
+	}
 	return store, collector, controller, nil
 }
 
