@@ -326,6 +326,67 @@ func (s *Store) init() error {
 		CREATE INDEX IF NOT EXISTS behavior_events_open
 			ON behavior_events (scope_id, expires_at)
 			WHERE batch_id IS NULL;
+		CREATE TABLE IF NOT EXISTS proactive_recommendations (
+			recommendation_id TEXT PRIMARY KEY,
+			scope_id TEXT NOT NULL,
+			task_id TEXT NOT NULL,
+			session_id TEXT NOT NULL,
+			result_ref TEXT NOT NULL,
+			safe_title TEXT NOT NULL,
+			safe_summary TEXT NOT NULL,
+			state TEXT NOT NULL,
+			evaluated_intent_seq INTEGER NOT NULL DEFAULT 0,
+			evaluated_activity_state TEXT NOT NULL DEFAULT '',
+			policy_version TEXT NOT NULL DEFAULT '',
+			grant_source TEXT NOT NULL DEFAULT '',
+			grant_device_id TEXT NOT NULL DEFAULT '',
+			grant_generation INTEGER NOT NULL DEFAULT 0,
+			needs_revalidation INTEGER NOT NULL DEFAULT 0,
+			evaluation_count INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS attention_daily_budget (
+			scope_id TEXT NOT NULL,
+			day TEXT NOT NULL,
+			used_count INTEGER NOT NULL DEFAULT 0,
+			last_consumed_at TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (scope_id, day)
+		);
+		CREATE TABLE IF NOT EXISTS attention_reservations (
+			reservation_id TEXT PRIMARY KEY,
+			scope_id TEXT NOT NULL,
+			day TEXT NOT NULL,
+			recommendation_id TEXT NOT NULL,
+			device_id TEXT NOT NULL,
+			state TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS delivery_claims (
+			recommendation_id TEXT PRIMARY KEY,
+			scope_id TEXT NOT NULL,
+			device_id TEXT NOT NULL,
+			claim_token TEXT NOT NULL,
+			state TEXT NOT NULL,
+			reservation_id TEXT NOT NULL,
+			claimed_at TEXT NOT NULL,
+			acked_at TEXT NOT NULL DEFAULT ''
+		);
+		CREATE TABLE IF NOT EXISTS proactive_task_bindings (
+			task_id TEXT PRIMARY KEY,
+			scope_id TEXT NOT NULL,
+			proposal_id TEXT NOT NULL,
+			snapshot_seq INTEGER NOT NULL,
+			grant_source TEXT NOT NULL,
+			grant_device_id TEXT NOT NULL,
+			grant_generation INTEGER NOT NULL,
+			state TEXT NOT NULL,
+			pause_requested INTEGER NOT NULL DEFAULT 0,
+			needs_revalidation INTEGER NOT NULL DEFAULT 0,
+			result_summary TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL
+		);
 	`)
 	return err
 }
