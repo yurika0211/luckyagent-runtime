@@ -21,6 +21,7 @@ import (
 	"github.com/yurika0211/luckyagent-runtime/middleware"
 	"github.com/yurika0211/luckyagent-runtime/proactive"
 	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
+	"github.com/yurika0211/luckyagent-runtime/proactive/behavior/winhost"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 	"github.com/yurika0211/luckyagent-runtime/rag"
 	"github.com/yurika0211/luckyagent-runtime/resilience"
@@ -451,11 +452,9 @@ func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig, behavi
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	sensitive := winhost.DefaultSensitiveApps()
 	collector, err := behavior.NewCollector(store, &behavior.Filter{
-		SensitiveApps: map[string]bool{
-			"keepassxc": true, "org.keepassxc.keepassxc": true,
-			"gnome-keyring": true, "1password": true, "bitwarden": true,
-		},
+		SensitiveApps: sensitive,
 	}, nil, *settings.EventTTL)
 	if err != nil {
 		_ = store.Close()
@@ -505,7 +504,7 @@ func StartBehaviorPipeline(homeDir string, legacy config.ProactiveConfig, behavi
 		controller.SetLocalCapturer(behavior.NewLocalFocusCapturer(
 			collector,
 			store,
-			behavior.NewOSFocusProvider(),
+			behavior.NewOSFocusProviderWithPlatform(homeDir),
 			behavior.LocalCaptureConfig{
 				ScopeID:  scopeID,
 				Interval: interval,

@@ -9,14 +9,82 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/yurika0211/luckyagent-runtime/proactive/behavior/winhost"
 )
 
 type linuxX11FocusProvider struct{}
 
-// NewOSFocusProvider returns an active-window sampler for Linux X11 sessions.
-// Without DISPLAY or xprop it degrades cleanly to a silent no-op.
+// NewOSFocusProvider returns WindowsHostFocusProvider when running inside WSL2/WSL
+// with WSL Interop support, or a Linux X11 active-window sampler otherwise.
 func NewOSFocusProvider() FocusProvider {
+	return NewOSFocusProviderWithPlatform("")
+}
+
+// NewOSFocusProviderWithPlatform resolves the platform capturer using homeDir to
+// locate bin/lh-capture.exe when running inside WSL.
+func NewOSFocusProviderWithPlatform(homeDir string) FocusProvider {
+	if winhost.IsWSL() {
+		return NewWindowsHostFocusProvider(homeDir)
+	}
 	return linuxX11FocusProvider{}
+}
+
+func (p linuxX11FocusProvider) ObserveWindow(ctx context.Context) (FocusObservation, error) {
+	sample, ok, err := p.ActiveWindow(ctx)
+	if err != nil {
+		return FocusObservation{State: FocusStateDisconnected, Reason: err.Error()}, err
+	}
+	if !ok {
+		reason := "no_active_window"
+		state := FocusStateIdleNoWindow
+		if strings.TrimSpace(os.Getenv("DISPLAY")) == "" {
+			if strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) != "" {
+				state = FocusStateUnsupported
+				reason = "wayland_without_xwayland_display"
+			} else {
+				reason = "no_display"
+			}
+		}
+		return FocusObservation{State: state, Reason: reason}, nil
+	}
+	return FocusObservation{Sample: sample, State: FocusStateFocused}, nil
+}
+
+func (linuxX11FocusProvider) Status() FocusProviderStatus {
+	display := strings.TrimSpace(os.Getenv("DISPLAY"))
+	wayland := strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY"))
+	if display == "" {
+		reason := "no_display"
+		if wayland != "" {
+			reason = "wayland_without_xwayland_display"
+		}
+		return FocusProviderStatus{
+			Provider:  "linux_x11",
+			Session:   "headless",
+			Available: false,
+			State:     FocusStateUnsupported,
+			Reason:    reason,
+		}
+	}
+	_, err := exec.LookPath("xprop")
+	if err != nil {
+		return FocusProviderStatus{
+			Provider:  "linux_x11",
+			Session:   "x11",
+			Available: false,
+			State:     FocusStateUnsupported,
+			Reason:    "xprop_not_found",
+		}
+	}
+	return FocusProviderStatus{
+		Provider:     "linux_x11",
+		Session:      "x11",
+		Available:    true,
+		State:        FocusStateIdleNoWindow,
+		Connected:    true,
+		Capabilities: []string{"foreground_app", "window_title"},
+	}
 }
 
 func (linuxX11FocusProvider) ActiveWindow(ctx context.Context) (FocusSample, bool, error) {

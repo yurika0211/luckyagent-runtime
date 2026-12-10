@@ -14,10 +14,11 @@ import (
 // The runtime grant row is the only generation authority. A body without
 // grant_generation is stored as generation 0 and is rejected.
 type Ingress struct {
-	Collector *Collector
-	Store     *Store
-	ScopeID   string
-	Token     string
+	Collector      *Collector
+	Store          *Store
+	ScopeID        string
+	Token          string
+	StatusProvider func() FocusProviderStatus
 }
 
 func (n *Ingress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -175,7 +176,11 @@ func (n *Ingress) grantStatus(w http.ResponseWriter, r *http.Request) {
 				"generation": gen, "authorized": auth, "paused": paused,
 			}
 		}
-		writeJSON(w, map[string]any{"device_id": deviceID, "sources": sources})
+		payload := map[string]any{"device_id": deviceID, "sources": sources}
+		if n.StatusProvider != nil {
+			payload["platform"] = n.StatusProvider()
+		}
+		writeJSON(w, payload)
 		return
 	}
 	if source == "" {
