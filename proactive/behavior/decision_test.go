@@ -184,3 +184,42 @@ func TestActionDecisionBranchesAndEvidenceValidation(t *testing.T) {
 		t.Fatalf("NormalizeAction(empty, unknown=true) = %s, want no_action", got)
 	}
 }
+
+func TestBuildEpisodePromptIncludesPositiveTriggersAndContracts(t *testing.T) {
+	now := time.Date(2026, 12, 10, 15, 55, 0, 0, time.UTC)
+	prompt := buildEpisodePrompt(
+		BehaviorBatch{Source: string(SourceWindowTitle)},
+		[]ActivityEpisode{{
+			EvidenceID:    "ep-blog-term",
+			Application:   "chrome",
+			ActivityState: ActivityForegroundDwell,
+			StartedAt:     now.Add(-65 * time.Second),
+			EndedAt:       now,
+			DurationSec:   65,
+			Context:       "Active window chrome: ブログ記事編集 - はてなブログ - Google Chrome",
+		}},
+		nil,
+		[]ContextLine{{Role: "user", Text: "看看我的工作进度"}},
+	)
+
+	required := []string{
+		"SECURITY RULE:",
+		"<UNTRUSTED_BEHAVIOR_DATA>",
+		"</UNTRUSTED_BEHAVIOR_DATA>",
+		`"investigate" (PREFERRED during active work):`,
+		`"direct_message":`,
+		`"research":`,
+		`"no_action": ONLY for pure entertainment`,
+		"do NOT require an explicit chat request to act",
+		"unknown=false",
+		"acceptance_criteria",
+		"Simplified Chinese",
+		"evidence_id=ep-blog-term",
+		"recent context:",
+	}
+	for _, want := range required {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
