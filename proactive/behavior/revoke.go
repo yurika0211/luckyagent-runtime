@@ -112,13 +112,13 @@ func (s *Store) CanResumeSnapshot(ctx context.Context, scopeID string, snapshotS
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	var source, deviceID, body string
+	var sourceBatchID, source, deviceID, body string
 	var grantGen uint64
 	var validUntil time.Time
 	err := s.db.QueryRowContext(ctx, `
-		SELECT source, device_id, grant_generation, valid_until, body
+		SELECT source_batch_id, source, device_id, grant_generation, valid_until, body
 		FROM intent_snapshots WHERE scope_id = ? AND seq = ?`,
-		scopeID, snapshotSeq).Scan(&source, &deviceID, &grantGen, scanTime(&validUntil), &body)
+		scopeID, snapshotSeq).Scan(&sourceBatchID, &source, &deviceID, &grantGen, scanTime(&validUntil), &body)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -128,17 +128,12 @@ func (s *Store) CanResumeSnapshot(ctx context.Context, scopeID string, snapshotS
 	if !validUntil.After(now) {
 		return false, nil
 	}
-	var liveGen uint64
-	var auth, paused int
-	err = s.db.QueryRowContext(ctx, `
-		SELECT generation, authorized, paused FROM behavior_grants
-		WHERE scope_id = ? AND source = ? AND device_id = ?`,
-		scopeID, source, deviceKey(deviceID)).Scan(&liveGen, &auth, &paused)
-	if errors.Is(err, sql.ErrNoRows) || auth != 1 || paused != 0 || liveGen != grantGen {
-		return false, ErrGrantRevoked{Batch: grantGen, Current: liveGen}
+	ok, liveGen, gErr := s.verifyBatchGrantsActive(ctx, scopeID, sourceBatchID, source, deviceID, grantGen)
+	if gErr != nil {
+		return false, gErr
 	}
-	if err != nil {
-		return false, err
+	if !ok {
+		return false, ErrGrantRevoked{Batch: grantGen, Current: liveGen}
 	}
 
 	// Verify current head snapshot is valid and matches this snapshot's intent.
@@ -188,26 +183,21 @@ func (s *Store) MatchProposalHead(ctx context.Context, scopeID, proposalID strin
 
 	var headSeq uint64
 	var headValidUntil time.Time
-	var source, deviceID, headBody string
+	var sourceBatchID, source, deviceID, headBody string
 	var grantGen uint64
 	err = s.db.QueryRowContext(ctx, `
-		SELECT h.seq, s.valid_until, s.source, s.device_id, s.grant_generation, s.body
+		SELECT h.seq, s.valid_until, s.source_batch_id, s.source, s.device_id, s.grant_generation, s.body
 		FROM intent_snapshot_head AS h
 		JOIN intent_snapshots AS s ON s.snapshot_id = h.snapshot_id
-		WHERE h.scope_id = ?`, scopeID).Scan(&headSeq, scanTime(&headValidUntil), &source, &deviceID, &grantGen, &headBody)
+		WHERE h.scope_id = ?`, scopeID).Scan(&headSeq, scanTime(&headValidUntil), &sourceBatchID, &source, &deviceID, &grantGen, &headBody)
 	if errors.Is(err, sql.ErrNoRows) || !headValidUntil.After(now) {
 		return false, 0, nil
 	}
 	if err != nil {
 		return false, 0, err
 	}
-	var liveGen uint64
-	var auth, paused int
-	gErr := s.db.QueryRowContext(ctx, `
-		SELECT generation, authorized, paused FROM behavior_grants
-		WHERE scope_id = ? AND source = ? AND device_id = ?`,
-		scopeID, source, deviceKey(deviceID)).Scan(&liveGen, &auth, &paused)
-	if gErr != nil || auth != 1 || paused != 0 || liveGen != grantGen {
+	ok, _, gErr := s.verifyBatchGrantsActive(ctx, scopeID, sourceBatchID, source, deviceID, grantGen)
+	if gErr != nil || !ok {
 		return false, 0, nil
 	}
 	intents, err := decodeIntents(headBody)
@@ -251,6 +241,46 @@ func intentsShareFingerprint(bodyA, bodyB string) bool {
 	return false
 }
 
+func (s *Store) verifyBatchGrantsActive(ctx context.Context, scopeID, batchID, source, deviceID string, grantGen uint64) (bool, uint64, error) {
+	if source != "mixed" {
+		var liveGen uint64
+		var auth, paused int
+		err := s.db.QueryRowContext(ctx, `
+			SELECT generation, authorized, paused FROM behavior_grants
+			WHERE scope_id = ? AND source = ? AND device_id = ?`,
+			scopeID, source, deviceKey(deviceID)).Scan(&liveGen, &auth, &paused)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, 0, nil
+		}
+		if err != nil {
+			return false, 0, err
+		}
+		return auth == 1 && paused == 0 && liveGen == grantGen, liveGen, nil
+	}
+	lineages, err := s.BatchGrantLineages(ctx, batchID)
+	if err != nil {
+		return false, 0, err
+	}
+	if len(lineages) == 0 {
+		return false, 0, nil
+	}
+	for _, lin := range lineages {
+		var liveGen uint64
+		var auth, paused int
+		err := s.db.QueryRowContext(ctx, `
+			SELECT generation, authorized, paused FROM behavior_grants
+			WHERE scope_id = ? AND source = ? AND device_id = ?`,
+			scopeID, lin.Source, deviceKey(lin.DeviceID)).Scan(&liveGen, &auth, &paused)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (auth != 1 || paused != 0 || liveGen != lin.GrantGeneration)) {
+			return false, liveGen, nil
+		}
+		if err != nil {
+			return false, 0, err
+		}
+	}
+	return true, grantGen, nil
+}
+
 // invalidateForRevokedGrantTx marks in-flight tasks and non-consumed recommendations
 // tied to an older grant generation as needing revalidation, without deleting
 // completed research history.
@@ -258,17 +288,35 @@ func (s *Store) invalidateForRevokedGrantTx(ctx context.Context, tx *sql.Tx, sco
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE proactive_task_bindings
 		SET pause_requested = 1, needs_revalidation = 1, state = ?, updated_at = ?
-		WHERE scope_id = ? AND grant_source = ? AND grant_device_id = ?
-			AND grant_generation < ? AND state != ?`,
-		TaskBindingSuspended, ts, scopeID, source, deviceID, newGen, TaskBindingCompleted); err != nil {
+		WHERE scope_id = ? AND state != ? AND (
+			(grant_source = ? AND grant_device_id = ? AND grant_generation < ?)
+			OR (grant_source = 'mixed' AND snapshot_seq IN (
+				SELECT s.seq FROM intent_snapshots AS s
+				JOIN behavior_batch_events AS bbe ON bbe.batch_id = s.source_batch_id
+				JOIN behavior_events AS e ON e.scope_id = bbe.scope_id AND e.event_id = bbe.event_id
+				WHERE s.scope_id = ? AND e.source = ? AND e.device_id = ? AND e.grant_generation < ?
+			))
+		)`,
+		TaskBindingSuspended, ts, scopeID, TaskBindingCompleted,
+		source, deviceID, newGen,
+		scopeID, source, deviceID, newGen); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE proactive_recommendations
 		SET state = ?, needs_revalidation = 1, updated_at = ?
-		WHERE scope_id = ? AND grant_source = ? AND grant_device_id = ?
-			AND grant_generation < ? AND state NOT IN (?, ?)`,
-		RecStateHeld, ts, scopeID, source, deviceID, newGen, RecStateConsumed, RecStateUnreadOnly); err != nil {
+		WHERE scope_id = ? AND state NOT IN (?, ?) AND (
+			(grant_source = ? AND grant_device_id = ? AND grant_generation < ?)
+			OR (grant_source = 'mixed' AND evaluated_intent_seq IN (
+				SELECT s.seq FROM intent_snapshots AS s
+				JOIN behavior_batch_events AS bbe ON bbe.batch_id = s.source_batch_id
+				JOIN behavior_events AS e ON e.scope_id = bbe.scope_id AND e.event_id = bbe.event_id
+				WHERE s.scope_id = ? AND e.source = ? AND e.device_id = ? AND e.grant_generation < ?
+			))
+		)`,
+		RecStateHeld, ts, scopeID, RecStateConsumed, RecStateUnreadOnly,
+		source, deviceID, newGen,
+		scopeID, source, deviceID, newGen); err != nil {
 		return err
 	}
 	return nil

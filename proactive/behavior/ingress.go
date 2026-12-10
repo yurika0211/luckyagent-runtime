@@ -88,7 +88,7 @@ func (n *Ingress) grant(w http.ResponseWriter, r *http.Request) {
 	if kind == "" {
 		kind = SourceOwnFocus
 	}
-	if kind != SourceOwnFocus {
+	if !IsSupportedSource(kind) {
 		writeJSON(w, map[string]any{"generation": 0, "authorized": false, "reason": "unavailable"})
 		return
 	}
@@ -149,21 +149,45 @@ func (n *Ingress) grantStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deviceID := r.URL.Query().Get("device_id")
-	if deviceID == "" && r.Body != nil {
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	if (deviceID == "" || source == "") && r.Body != nil {
 		var body struct {
 			DeviceID string `json:"device_id"`
 			Source   string `json:"source"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		deviceID = body.DeviceID
+		if deviceID == "" {
+			deviceID = body.DeviceID
+		}
+		if source == "" {
+			source = strings.TrimSpace(body.Source)
+		}
 	}
-	generation, authorized, paused, err := n.Store.DeviceGrantState(r.Context(), n.ScopeID, string(SourceOwnFocus), deviceID)
+	if source == "all" {
+		sources := map[string]any{}
+		for _, k := range []SourceKind{SourceOwnFocus, SourceForegroundApp, SourceWindowTitle} {
+			gen, auth, paused, err := n.Store.DeviceGrantState(r.Context(), n.ScopeID, string(k), deviceID)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			sources[string(k)] = map[string]any{
+				"generation": gen, "authorized": auth, "paused": paused,
+			}
+		}
+		writeJSON(w, map[string]any{"device_id": deviceID, "sources": sources})
+		return
+	}
+	if source == "" {
+		source = string(SourceOwnFocus)
+	}
+	generation, authorized, paused, err := n.Store.DeviceGrantState(r.Context(), n.ScopeID, source, deviceID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, map[string]any{
-		"generation": generation, "authorized": authorized, "paused": paused,
+		"source": source, "generation": generation, "authorized": authorized, "paused": paused,
 	})
 }
 
@@ -179,6 +203,10 @@ func (n *Ingress) event(w http.ResponseWriter, r *http.Request) {
 		AppID           string `json:"app_id"`
 		Window          string `json:"window"`
 		Summary         string `json:"summary"`
+		ActivityState   string `json:"activity_state"`
+		StartedAt       string `json:"started_at"`
+		EndedAt         string `json:"ended_at"`
+		DurationSec     int64  `json:"duration_sec"`
 		GrantGeneration uint64 `json:"grant_generation"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -189,11 +217,31 @@ func (n *Ingress) event(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"accepted": false, "reason": "grant_generation is required"})
 		return
 	}
+	src := SourceKind(strings.TrimSpace(body.Source))
+	if src == SourceOwnFocus && (strings.TrimSpace(body.AppID) != "" || strings.TrimSpace(body.Window) != "") && !isOwnWindow(body.AppID, body.Window) {
+		writeJSON(w, map[string]any{"accepted": false, "inserted": false, "reason": "own_focus_scope_violation"})
+		return
+	}
+	now := time.Now().UTC()
+	observedAt := now
+	var startedAt, endedAt time.Time
+	if s := strings.TrimSpace(body.StartedAt); s != "" {
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			startedAt = t.UTC()
+			observedAt = startedAt
+		}
+	}
+	if s := strings.TrimSpace(body.EndedAt); s != "" {
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			endedAt = t.UTC()
+		}
+	}
 	inserted, err := n.Collector.Record(r.Context(), Observation{
-		EventID: body.EventID, DeviceID: body.DeviceID, Source: SourceKind(body.Source),
+		EventID: body.EventID, DeviceID: body.DeviceID, Source: src,
 		AppID: body.AppID, Window: body.Window, Summary: body.Summary, ScopeID: n.ScopeID,
-		GrantGeneration: body.GrantGeneration, ObservedAt: time.Now().UTC(),
-	}, time.Now().UTC())
+		ActivityState: body.ActivityState, StartedAt: startedAt, EndedAt: endedAt, DurationSec: body.DurationSec,
+		GrantGeneration: body.GrantGeneration, ObservedAt: observedAt,
+	}, now)
 	var dropped DropError
 	if errors.As(err, &dropped) {
 		writeJSON(w, map[string]any{"accepted": false, "inserted": false, "reason": string(dropped.Reason)})
