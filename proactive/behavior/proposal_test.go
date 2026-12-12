@@ -142,6 +142,88 @@ func TestMissingSnapshotCreatesNoProposal(t *testing.T) {
 	}
 }
 
+func TestCloseProposalDropsItFromOpenList(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	headForProposal(t, store, "user-1", 1)
+	created, ok, err := store.Opportunity(ctx, "user-1", 1, Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the failing crate"},
+	})
+	if err != nil || !ok {
+		t.Fatalf("create: %+v ok=%v err=%v", created, ok, err)
+	}
+	var open int
+	if err := store.db.QueryRow(`SELECT open FROM behavior_proposals WHERE proposal_id = ?`, created.ProposalID).Scan(&open); err != nil {
+		t.Fatal(err)
+	}
+	if open != 1 {
+		t.Fatalf("open after insert = %d", open)
+	}
+	listed, err := store.ListProposals(ctx, "user-1", true)
+	if err != nil || len(listed) != 1 || listed[0].ProposalID != created.ProposalID {
+		t.Fatalf("open list after insert = %+v err=%v", listed, err)
+	}
+	if err := store.CloseProposal(ctx, "user-1", created.ProposalID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`SELECT open FROM behavior_proposals WHERE proposal_id = ?`, created.ProposalID).Scan(&open); err != nil {
+		t.Fatal(err)
+	}
+	if open != 0 {
+		t.Fatalf("open after close = %d", open)
+	}
+	listed, err = store.ListProposals(ctx, "user-1", true)
+	if err != nil || len(listed) != 0 {
+		t.Fatalf("open list after close = %+v err=%v", listed, err)
+	}
+	all, err := store.ListProposals(ctx, "user-1", false)
+	if err != nil || len(all) != 1 {
+		t.Fatalf("closed proposal left the full list: %+v err=%v", all, err)
+	}
+	if err := store.CloseProposal(ctx, "user-1", created.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`SELECT open FROM behavior_proposals WHERE proposal_id = ?`, created.ProposalID).Scan(&open); err != nil {
+		t.Fatal(err)
+	}
+	if open != 0 {
+		t.Fatalf("second close changed open to %d", open)
+	}
+}
+
+func TestExpiredSnapshotIsNotAnOpenProposal(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	headForProposal(t, store, "user-1", 1)
+	created, ok, err := store.Opportunity(ctx, "user-1", 1, Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does the snapshot expire",
+		AcceptanceCriteria: []string{"name the deadline"},
+	})
+	if err != nil || !ok {
+		t.Fatalf("create: %+v ok=%v err=%v", created, ok, err)
+	}
+	past := utc(time.Now().UTC().Add(-time.Minute))
+	if _, err := store.db.Exec(`UPDATE intent_snapshots SET valid_until = ? WHERE scope_id = ? AND seq = 1`, past, "user-1"); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := store.ListProposals(ctx, "user-1", true)
+	if err != nil || len(listed) != 0 {
+		t.Fatalf("expired proposal stayed open: %+v err=%v", listed, err)
+	}
+	var open int
+	if err := store.db.QueryRow(`SELECT open FROM behavior_proposals WHERE proposal_id = ?`, created.ProposalID).Scan(&open); err != nil {
+		t.Fatal(err)
+	}
+	if open != 1 {
+		t.Fatalf("expiry filter wrote open = %d", open)
+	}
+	all, err := store.ListProposals(ctx, "user-1", false)
+	if err != nil || len(all) != 1 || all[0].ProposalID != created.ProposalID {
+		t.Fatalf("expired proposal missing from full list: %+v err=%v", all, err)
+	}
+}
+
 func TestUnknownIntentProducesNoProposal(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()

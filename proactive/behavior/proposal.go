@@ -241,17 +241,49 @@ func (intent Intent) Acceptance() []string {
 	return intent.AcceptanceCriteria
 }
 
+// CloseProposal sets open=0 for the proposal identified by proposalID or
+// fingerprint. Missing rows are a no-op, and a second close stays open=0.
+// Callers in the app enqueue path must call this when the task is blocked or
+// expired, and when the user rejects the proposal. Those states are not
+// written in this package. Validity itself is not a column here: an open row
+// whose intent_snapshots.valid_until is already past is omitted by
+// ListProposals(openOnly=true) without a separate close.
+func (s *Store) CloseProposal(ctx context.Context, scopeID, id string) error {
+	if s == nil || s.db == nil {
+		return errors.New("behavior: store is required")
+	}
+	id = strings.TrimSpace(id)
+	if strings.TrimSpace(scopeID) == "" || id == "" {
+		return errors.New("behavior: scope_id and proposal id are required")
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE behavior_proposals SET open = 0
+		WHERE scope_id = ? AND (proposal_id = ? OR fingerprint = ?)`,
+		scopeID, id, id)
+	return err
+}
+
 // ListProposals returns persisted research proposals for scopeID.
+// openOnly keeps rows with open=1 whose snapshot valid_until is still after
+// now. valid_until lives on intent_snapshots, matched by snapshot_seq, not on
+// the proposal row.
 func (s *Store) ListProposals(ctx context.Context, scopeID string, openOnly bool) ([]ResearchProposal, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("behavior: store is required")
 	}
 	query := `SELECT body, proposal_id, snapshot_seq FROM behavior_proposals WHERE scope_id = ?`
+	args := []any{scopeID}
 	if openOnly {
-		query += ` AND open = 1`
+		query += ` AND open = 1 AND EXISTS (
+			SELECT 1 FROM intent_snapshots AS s
+			WHERE s.scope_id = behavior_proposals.scope_id
+			  AND s.seq = behavior_proposals.snapshot_seq
+			  AND s.valid_until > ?
+		)`
+		args = append(args, utc(time.Now().UTC()))
 	}
 	query += ` ORDER BY snapshot_seq DESC`
-	rows, err := s.db.QueryContext(ctx, query, scopeID)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
