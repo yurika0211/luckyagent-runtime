@@ -42,9 +42,9 @@ func TestMCPConfigRoundTripAndIsolation(t *testing.T) {
 	}
 	next := m.Get()
 	next.MCP.Servers["remote"] = mcpclient.ServerConfig{URL: "https://other.example/mcp"}
-	_, restart := ReloadClassification(before, next)
-	if !slices.Contains(restart, "runtime_services") {
-		t.Fatalf("MCP config misclassified: %v", restart)
+	hot, restart := ReloadClassification(before, next)
+	if !slices.Contains(hot, "mcp") || slices.Contains(restart, "runtime_services") {
+		t.Fatalf("MCP config misclassified: hot=%v restart=%v", hot, restart)
 	}
 	if err := os.WriteFile(m.ConfigFile(), []byte(`{"mcp":{"servers":{"broken":{"url":"file:///tmp/mcp"}}}}`), 0600); err != nil {
 		t.Fatal(err)
