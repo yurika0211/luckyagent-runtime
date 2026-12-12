@@ -123,7 +123,7 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	if mode != ActionInvestigate {
 		mode = ActionResearch
 	}
-	fingerprint := Fingerprint(intent.Project, intent.Goal, intent.Question)
+	fingerprint := Fingerprint(intent)
 	proposal := ResearchProposal{
 		ProposalID:     fingerprint + ":" + itoa(seq),
 		Fingerprint:    fingerprint,
@@ -185,9 +185,9 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 		seen[item] = true
 		stored.Evidence = append(stored.Evidence, item)
 	}
+	stored.ProposalID = storedID
 	stored.MergeIntoExisting = true
 	stored.Outcome = OutcomeMerged
-	stored.ProposalID = storedID
 	merged, err := json.Marshal(stored)
 	if err != nil {
 		return ResearchProposal{}, false, err
@@ -205,17 +205,29 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	return stored, true, nil
 }
 
-// Fingerprint is the normalized project, goal, and question. Two intents with
-// any of those three different do not share a fingerprint, however similar
-// their wording is before normalization.
-func Fingerprint(project, goal, question string) string {
-	sum := sha256.Sum256([]byte(normalizeText(project) + "\n" + normalizeText(goal) + "\n" + normalizeText(question)))
+// Fingerprint is the stable project plus a stable object when the intent has
+// one, otherwise the normalized goal. Question is a rewrite of the same
+// opportunity and does not participate. Intent has no separate object field
+// (no file path, issue number, or target), so the key is project and goal.
+// A different project or a different normalized goal does not share a
+// fingerprint. Normalization is TrimSpace, collapsed whitespace, and trimmed
+// edge punctuation — not semantic similarity.
+func Fingerprint(intent Intent) string {
+	sum := sha256.Sum256([]byte(normalizeText(intent.Project) + "\n" + normalizeGoal(intent.Goal)))
 	return hex.EncodeToString(sum[:])
 }
 
 func normalizeText(text string) string {
 	fields := strings.FieldsFunc(strings.ToLower(text), unicode.IsSpace)
 	return strings.Join(fields, " ")
+}
+
+func normalizeGoal(text string) string {
+	return strings.TrimFunc(normalizeText(text), isEdgePunct)
+}
+
+func isEdgePunct(r rune) bool {
+	return unicode.IsPunct(r) || unicode.IsSymbol(r)
 }
 
 func itoa(n uint64) string {

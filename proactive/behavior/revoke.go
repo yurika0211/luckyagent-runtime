@@ -208,7 +208,7 @@ func (s *Store) MatchProposalHead(ctx context.Context, scopeID, proposalID strin
 		if intent.Unknown {
 			continue
 		}
-		if Fingerprint(intent.Project, intent.Goal, intent.Question) == fp {
+		if Fingerprint(intent) == fp {
 			return true, headSeq, nil
 		}
 	}
@@ -226,7 +226,7 @@ func intentsShareFingerprint(bodyA, bodyB string) bool {
 		if in.Unknown {
 			continue
 		}
-		if fp := Fingerprint(in.Project, in.Goal, in.Question); fp != "" {
+		if fp := Fingerprint(in); fp != "" {
 			fps[fp] = true
 		}
 	}
@@ -234,7 +234,7 @@ func intentsShareFingerprint(bodyA, bodyB string) bool {
 		if in.Unknown {
 			continue
 		}
-		if fps[Fingerprint(in.Project, in.Goal, in.Question)] {
+		if fps[Fingerprint(in)] {
 			return true
 		}
 	}

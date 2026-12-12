@@ -76,12 +76,61 @@ func TestSameFingerprintProducesOneProposal(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT body FROM behavior_proposals`).Scan(&body); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Count(body, "e2") != 1 {
+	if strings.Count(body, `"e2"`) != 1 {
 		t.Fatalf("repeat merge duplicated evidence: %s", body)
 	}
 }
 
-func TestDifferentQuestionIsADifferentProposal(t *testing.T) {
+func TestQuestionDoesNotChangeFingerprint(t *testing.T) {
+	left := Intent{Project: "desk", Goal: "fix the build", Question: "why does cargo test fail"}
+	right := Intent{Project: "desk", Goal: "fix the build", Question: "why does go test fail"}
+	if Fingerprint(left) != Fingerprint(right) {
+		t.Fatal("question rewrite produced a different fingerprint")
+	}
+	if Fingerprint(left) == Fingerprint(Intent{Project: "other", Goal: left.Goal, Question: left.Question}) {
+		t.Fatal("different project shared a fingerprint")
+	}
+	if Fingerprint(left) == Fingerprint(Intent{Project: left.Project, Goal: "explain the crash", Question: left.Question}) {
+		t.Fatal("different goal shared a fingerprint")
+	}
+}
+
+func TestNormalizedGoalSharesFingerprint(t *testing.T) {
+	left := Fingerprint(Intent{Project: " Desk ", Goal: "  Fix   the build!! "})
+	right := Fingerprint(Intent{Project: "desk", Goal: "fix the build"})
+	if left != right {
+		t.Fatal("goal normalization diverged")
+	}
+}
+
+func TestSameObjectDifferentQuestionDoesNotInsertSecondOpenProposal(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	headForProposal(t, store, "user-1", 1)
+	left, ok, err := store.Opportunity(ctx, "user-1", 1, Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the crate"}, Evidence: []string{"e1"},
+	})
+	if err != nil || !ok || left.MergeIntoExisting {
+		t.Fatalf("left missing: %+v err=%v", left, err)
+	}
+	right, ok, err := store.Opportunity(ctx, "user-1", 1, Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does go test fail",
+		AcceptanceCriteria: []string{"name the package"}, Evidence: []string{"e2"},
+	})
+	if err != nil || !ok || !right.MergeIntoExisting || right.ProposalID != left.ProposalID || right.Fingerprint != left.Fingerprint {
+		t.Fatalf("different question inserted another open proposal: %+v err=%v", right, err)
+	}
+	var rows int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM behavior_proposals WHERE open = 1`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("open proposal rows = %d", rows)
+	}
+}
+
+func TestDifferentProjectOrGoalInsertsAnotherProposal(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
 	headForProposal(t, store, "user-1", 1)
@@ -93,20 +142,25 @@ func TestDifferentQuestionIsADifferentProposal(t *testing.T) {
 		t.Fatalf("left missing: %v", err)
 	}
 	right, ok, err := store.Opportunity(ctx, "user-1", 1, Intent{
-		Project: "desk", Goal: "fix the build", Question: "why does go test fail",
-		AcceptanceCriteria: []string{"name the package"},
+		Project: "desk", Goal: "explain the crash", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the crate"},
 	})
 	if err != nil || !ok || right.MergeIntoExisting || right.Fingerprint == left.Fingerprint {
-		t.Fatalf("different question was merged: %+v err=%v", right, err)
+		t.Fatalf("different goal was merged: %+v err=%v", right, err)
 	}
-}
-
-func TestSimilarityDoesNotMergeDifferentFields(t *testing.T) {
-	a := Fingerprint("billing", "reduce latency", "which query is slow")
-	b := Fingerprint("billing", "reduce latency", "which query is slower")
-	c := Fingerprint("billing-api", "reduce latency", "which query is slow")
-	if a == b || a == c {
-		t.Fatalf("similarity collapsed distinct fields: %s %s %s", a, b, c)
+	other, ok, err := store.Opportunity(ctx, "user-1", 1, Intent{
+		Project: "billing", Goal: "fix the build", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the crate"},
+	})
+	if err != nil || !ok || other.MergeIntoExisting || other.Fingerprint == left.Fingerprint {
+		t.Fatalf("different project was merged: %+v err=%v", other, err)
+	}
+	var rows int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM behavior_proposals`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 3 {
+		t.Fatalf("proposal rows = %d", rows)
 	}
 }
 
