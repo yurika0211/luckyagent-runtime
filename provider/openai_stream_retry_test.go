@@ -666,6 +666,232 @@ func TestCallOpenAIStreamRetriesReasoningContentErrorWithBackfilledAssistantHist
 	}
 }
 
+func TestCallOpenAIRetriesWhenEndpointRejectsDisablingThinking(t *testing.T) {
+	orig := openAIHTTPClient
+	t.Cleanup(func() {
+		openAIHTTPClient = orig
+	})
+
+	var bodies []string
+	openAIHTTPClient = &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			bodyBytes, _ := io.ReadAll(req.Body)
+			bodies = append(bodies, string(bodyBytes))
+			if len(bodies) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"Model does not support disabling thinking. Please use low, high, or max.","type":"invalid_request_error"}}`)),
+					Request:    req,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"choices":[{"index":0,"message":{"role":"assistant","content":"logged-in cause"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)),
+				Request:    req,
+			}, nil
+		}),
+	}
+
+	cfg := Config{
+		LlmProvider: LlmProvider{
+			BaseURL:         "https://api.example.com/v1",
+			APIKey:          "sk-test",
+			Model:           "deepseek-v4-flash",
+			ReasoningEffort: "none",
+		},
+	}
+	resp, err := callOpenAI(context.Background(), cfg, []Message{{Role: "user", Content: "why can't the game log in"}}, CallOptions{})
+	if err != nil {
+		t.Fatalf("callOpenAI returned error: %v", err)
+	}
+	if resp.Content != "logged-in cause" {
+		t.Fatalf("expected retried answer, got %q", resp.Content)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("expected two requests, got %d", len(bodies))
+	}
+	if !strings.Contains(bodies[0], `"reasoning_effort":"none"`) {
+		t.Fatalf("first request should keep none, got %s", bodies[0])
+	}
+	if !strings.Contains(bodies[1], `"reasoning_effort":"low"`) {
+		t.Fatalf("retry should use low, got %s", bodies[1])
+	}
+}
+
+func TestCallOpenAIStreamRetriesWhenEndpointRejectsDisablingThinking(t *testing.T) {
+	orig := openAIHTTPClient
+	t.Cleanup(func() {
+		openAIHTTPClient = orig
+	})
+
+	var bodies []string
+	openAIHTTPClient = &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			bodyBytes, _ := io.ReadAll(req.Body)
+			bodies = append(bodies, string(bodyBytes))
+			if len(bodies) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"Model does not support disabling thinking. Please use low, high, or max.","type":"invalid_request_error"}}`)),
+					Request:    req,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body: io.NopCloser(strings.NewReader(
+					"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stream-ok\"},\"finish_reason\":\"\"}]}\n\n" +
+						"data: [DONE]\n\n",
+				)),
+				Request: req,
+			}, nil
+		}),
+	}
+
+	cfg := Config{
+		LlmProvider: LlmProvider{
+			BaseURL:         "https://api.example.com/v1",
+			APIKey:          "sk-test",
+			Model:           "deepseek-v4-flash",
+			ReasoningEffort: "none",
+		},
+	}
+	ch, err := callOpenAIStream(context.Background(), cfg, []Message{{Role: "user", Content: "why can't the game log in"}}, CallOptions{})
+	if err != nil {
+		t.Fatalf("callOpenAIStream returned error: %v", err)
+	}
+	var got strings.Builder
+	for chunk := range ch {
+		if chunk.Err != nil {
+			t.Fatalf("stream chunk error: %v", chunk.Err)
+		}
+		got.WriteString(chunk.Content)
+	}
+	if got.String() != "stream-ok" {
+		t.Fatalf("expected retried stream, got %q", got.String())
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("expected two requests, got %d", len(bodies))
+	}
+	if !strings.Contains(bodies[1], `"reasoning_effort":"low"`) {
+		t.Fatalf("stream retry should use low, got %s", bodies[1])
+	}
+}
+
+func TestCallOpenAIDoesNotRetryThinkingDisabledWhenAlreadyLow(t *testing.T) {
+	orig := openAIHTTPClient
+	t.Cleanup(func() {
+		openAIHTTPClient = orig
+	})
+
+	var calls int
+	openAIHTTPClient = &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			_, _ = io.ReadAll(req.Body)
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"Model does not support disabling thinking. Please use low, high, or max.","type":"invalid_request_error"}}`)),
+				Request:    req,
+			}, nil
+		}),
+	}
+
+	cfg := Config{
+		LlmProvider: LlmProvider{
+			BaseURL:         "https://api.example.com/v1",
+			APIKey:          "sk-test",
+			Model:           "deepseek-v4-flash",
+			ReasoningEffort: "low",
+		},
+	}
+	_, err := callOpenAI(context.Background(), cfg, []Message{{Role: "user", Content: "hi"}}, CallOptions{})
+	if err == nil {
+		t.Fatal("expected the rejected low request to fail")
+	}
+	if !strings.Contains(err.Error(), "does not support disabling thinking") {
+		t.Fatalf("expected the endpoint message, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected one request, got %d", calls)
+	}
+}
+
+func TestCallOpenAIKeepsNoneWhenEndpointAcceptsIt(t *testing.T) {
+	orig := openAIHTTPClient
+	t.Cleanup(func() {
+		openAIHTTPClient = orig
+	})
+
+	var body string
+	openAIHTTPClient = &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			bodyBytes, _ := io.ReadAll(req.Body)
+			body = string(bodyBytes)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)),
+				Request:    req,
+			}, nil
+		}),
+	}
+
+	cfg := Config{
+		LlmProvider: LlmProvider{
+			BaseURL:         "https://api.deepseek.com/v1",
+			APIKey:          "sk-test",
+			Model:           "deepseek-v4-flash",
+			ReasoningEffort: "none",
+		},
+	}
+	if _, err := callOpenAI(context.Background(), cfg, []Message{{Role: "user", Content: "hi"}}, CallOptions{}); err != nil {
+		t.Fatalf("callOpenAI returned error: %v", err)
+	}
+	if !strings.Contains(body, `"reasoning_effort":"none"`) {
+		t.Fatalf("accepted endpoint should still receive none, got %s", body)
+	}
+}
+
+func TestCallOpenAIOmitsUnsetReasoningEffort(t *testing.T) {
+	orig := openAIHTTPClient
+	t.Cleanup(func() {
+		openAIHTTPClient = orig
+	})
+
+	var body string
+	openAIHTTPClient = &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			bodyBytes, _ := io.ReadAll(req.Body)
+			body = string(bodyBytes)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)),
+				Request:    req,
+			}, nil
+		}),
+	}
+
+	cfg := Config{
+		LlmProvider: LlmProvider{
+			BaseURL: "https://api.example.com/v1",
+			APIKey:  "sk-test",
+			Model:   "deepseek-v4-flash",
+		},
+	}
+	if _, err := callOpenAI(context.Background(), cfg, []Message{{Role: "user", Content: "hi"}}, CallOptions{}); err != nil {
+		t.Fatalf("callOpenAI returned error: %v", err)
+	}
+	if strings.Contains(body, "reasoning_effort") {
+		t.Fatalf("unset effort should be omitted, got %s", body)
+	}
+}
+
 func TestConvertOpenAIUsageSupportsTerraCacheAliases(t *testing.T) {
 	usage := &openaiUsage{
 		PromptTokens:         1000,

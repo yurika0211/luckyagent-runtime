@@ -4,6 +4,14 @@ A fallback chain tries configured models in order. Each node is identified by
 provider name, model, endpoint and a short credential hash. Logs print those
 four fields and never print the credential itself.
 
+## Thinking effort
+
+`reasoning_effort: none` is sent as configured. It is only valid on endpoints
+that allow thinking to be turned off. When Chat Completions or Responses
+returns HTTP 400 `does not support disabling thinking`, that request is sent
+once more with `low`. A request that already used `low` or a higher effort is
+not changed, and the API error is returned. An unset effort is omitted.
+
 ## Model errors
 
 `model_not_found`, `model not found`, HTTP 404 and

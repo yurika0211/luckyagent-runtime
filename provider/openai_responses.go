@@ -134,7 +134,7 @@ func buildResponsesRequest(cfg Config, messages []Message, opts CallOptions, str
 			req.ToolChoice = "auto"
 		}
 	}
-	effort := normalizedReasoningEffort(cfg.LlmProvider.ReasoningEffort)
+	effort := requestReasoningEffort(cfg, opts)
 	summary := strings.TrimSpace(cfg.LlmProvider.ReasoningSummary)
 	if effort != "" || summary != "" {
 		req.Reasoning = &responsesReasoning{Effort: effort, Summary: summary}
@@ -318,6 +318,12 @@ func callOpenAIResponses(ctx context.Context, cfg Config, messages []Message, op
 	capture.writeResponseBody(respBody)
 	if resp.StatusCode != 200 {
 		log.Printf("[provider] responses non-200: model=%s url=%s status=%d body=%s", cfg.LlmProvider.Model, strings.TrimRight(cfg.LlmProvider.BaseURL, "/")+"/responses", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		if isThinkingDisabledRejected(resp.StatusCode, respBody) {
+			if retryOpts, ok := thinkingDisabledRetryOptions(cfg, opts); ok {
+				log.Printf("[provider] endpoint rejected disabling thinking; retrying responses once with reasoning_effort=%s model=%s", retryOpts.ReasoningEffort, cfg.LlmProvider.Model)
+				return callOpenAIResponses(ctx, cfg, normalizedMessages, retryOpts)
+			}
+		}
 		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(respBody))
 	}
 
@@ -438,6 +444,12 @@ func callOpenAIResponsesStream(ctx context.Context, cfg Config, messages []Messa
 		capture.writeResponseMeta(resp.StatusCode, resp.Header)
 		capture.writeResponseBody(respBody)
 		log.Printf("[provider] responses stream non-200: model=%s url=%s status=%d body=%s", cfg.LlmProvider.Model, strings.TrimRight(cfg.LlmProvider.BaseURL, "/")+"/responses", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		if isThinkingDisabledRejected(resp.StatusCode, respBody) {
+			if retryOpts, ok := thinkingDisabledRetryOptions(cfg, opts); ok {
+				log.Printf("[provider] endpoint rejected disabling thinking; retrying responses stream once with reasoning_effort=%s model=%s", retryOpts.ReasoningEffort, cfg.LlmProvider.Model)
+				return callOpenAIResponsesStream(ctx, cfg, normalizedMessages, retryOpts)
+			}
+		}
 		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(respBody))
 	}
 	capture.writeResponseMeta(resp.StatusCode, resp.Header)

@@ -558,7 +558,7 @@ func callOpenAI(ctx context.Context, cfg Config, messages []Message, opts CallOp
 		Stream:              false,
 		PromptCacheKey:      strings.TrimSpace(cfg.LlmProvider.PromptCacheKey),
 	}
-	if effort := normalizedReasoningEffort(cfg.LlmProvider.ReasoningEffort); effort != "" {
+	if effort := requestReasoningEffort(cfg, opts); effort != "" {
 		reqBody.ReasoningEffort = effort
 	}
 
@@ -601,6 +601,12 @@ func callOpenAI(ctx context.Context, cfg Config, messages []Message, opts CallOp
 			if retryMessages, changed := backfillAssistantMessagesMissingReasoningContent(normalizedMessages); changed {
 				log.Printf("[provider] retrying with backfilled assistant reasoning_content: messages=%d", len(retryMessages))
 				return callOpenAI(ctx, cfg, retryMessages, opts)
+			}
+		}
+		if isThinkingDisabledRejected(resp.StatusCode, respBody) {
+			if retryOpts, ok := thinkingDisabledRetryOptions(cfg, opts); ok {
+				log.Printf("[provider] endpoint rejected disabling thinking; retrying once with reasoning_effort=%s model=%s", retryOpts.ReasoningEffort, cfg.LlmProvider.Model)
+				return callOpenAI(ctx, cfg, normalizedMessages, retryOpts)
 			}
 		}
 		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(respBody))
@@ -691,6 +697,37 @@ func isReasoningContentRequiredError(statusCode int, body []byte) bool {
 	}
 	msg := strings.ToLower(string(body))
 	return strings.Contains(msg, "reasoning_content") && strings.Contains(msg, "thinking") && strings.Contains(msg, "must")
+}
+
+// requestReasoningEffort 取本次请求实际发送的思考强度。
+// 调用选项优先于配置。auto 与空值省略字段。none 原样发送，
+// 只有端点明确拒绝关闭思考时才改档。
+func requestReasoningEffort(cfg Config, opts CallOptions) string {
+	if effort := normalizedReasoningEffort(opts.ReasoningEffort); effort != "" {
+		return effort
+	}
+	return normalizedReasoningEffort(cfg.LlmProvider.ReasoningEffort)
+}
+
+// isThinkingDisabledRejected 识别「模型不允许关闭思考」的 400。
+// 现场文案：Model does not support disabling thinking. Please use low, high, or max.
+func isThinkingDisabledRejected(statusCode int, body []byte) bool {
+	if statusCode != http.StatusBadRequest {
+		return false
+	}
+	msg := strings.ToLower(string(body))
+	return strings.Contains(msg, "does not support disabling thinking")
+}
+
+// thinkingDisabledRetryOptions 把被拒的关闭思考改成该端点的最低档 low，只重试一次。
+// 已经在用 low 或更高档时不再改请求。
+func thinkingDisabledRetryOptions(cfg Config, opts CallOptions) (CallOptions, bool) {
+	sent := requestReasoningEffort(cfg, opts)
+	if sent != "none" && sent != "minimal" {
+		return opts, false
+	}
+	opts.ReasoningEffort = "low"
+	return opts, true
 }
 
 func backfillAssistantMessagesMissingReasoningContent(messages []Message) ([]Message, bool) {
@@ -832,7 +869,7 @@ func callOpenAIStream(ctx context.Context, cfg Config, messages []Message, opts 
 		StreamOptions:       &openAIStreamOptions{IncludeUsage: true},
 		PromptCacheKey:      strings.TrimSpace(cfg.LlmProvider.PromptCacheKey),
 	}
-	if effort := normalizedReasoningEffort(cfg.LlmProvider.ReasoningEffort); effort != "" {
+	if effort := requestReasoningEffort(cfg, opts); effort != "" {
 		reqBody.ReasoningEffort = effort
 	}
 
@@ -870,6 +907,12 @@ func callOpenAIStream(ctx context.Context, cfg Config, messages []Message, opts 
 			if retryMessages, changed := backfillAssistantMessagesMissingReasoningContent(normalizedMessages); changed {
 				log.Printf("[provider] retrying stream with backfilled assistant reasoning_content: messages=%d", len(retryMessages))
 				return callOpenAIStream(ctx, cfg, retryMessages, opts)
+			}
+		}
+		if isThinkingDisabledRejected(resp.StatusCode, respBody) {
+			if retryOpts, ok := thinkingDisabledRetryOptions(cfg, opts); ok {
+				log.Printf("[provider] endpoint rejected disabling thinking; retrying stream once with reasoning_effort=%s model=%s", retryOpts.ReasoningEffort, cfg.LlmProvider.Model)
+				return callOpenAIStream(ctx, cfg, normalizedMessages, retryOpts)
 			}
 		}
 		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(respBody))
