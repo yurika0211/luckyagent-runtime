@@ -63,6 +63,29 @@ func TestRestartFieldsStayRestartRequired(t *testing.T) {
 	}
 }
 
+func TestRestartClassificationLeavesLiveBindings(t *testing.T) {
+	oldCfg := DefaultConfig()
+	liveAddr := oldCfg.Server.Addr
+	liveQueue := oldCfg.Autonomy.QueueBuffer
+	liveTopK := oldCfg.RAG.TopK
+	newCfg := cloneConfig(oldCfg)
+	newCfg.Server.Addr = ":1"
+	newCfg.Autonomy.QueueBuffer = liveQueue + 32
+	newCfg.RAG.TopK = liveTopK + 4
+	_, restart := ReloadClassification(oldCfg, newCfg)
+	if !slices.Contains(restart, "server") || !slices.Contains(restart, "runtime_services") {
+		t.Fatalf("restart %#v", restart)
+	}
+	if oldCfg.Server.Addr != liveAddr || oldCfg.Autonomy.QueueBuffer != liveQueue || oldCfg.RAG.TopK != liveTopK {
+		t.Fatal("classification rewrote the live config")
+	}
+	// Execution trust is security_mode.json, not a Config field. Classification
+	// has no path that widens it.
+	if newCfg.Server.Addr == oldCfg.Server.Addr {
+		t.Fatal("fixture did not change")
+	}
+}
+
 func TestLogLevelChangeDoesNotRestartServer(t *testing.T) {
 	oldCfg := DefaultConfig()
 	newCfg := cloneConfig(oldCfg)
