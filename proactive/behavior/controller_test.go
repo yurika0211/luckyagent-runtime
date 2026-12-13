@@ -308,6 +308,12 @@ func TestSameIntentKeepsOneProposalAndADifferentIntentAddsAnother(t *testing.T) 
 	if rows != 1 || !strings.Contains(body, "LuckyAgent window focused") {
 		t.Fatalf("same intent rows=%d body=%s", rows, body)
 	}
+	// Merging moves the proposal to the head snapshot, so select it by
+	// fingerprint rather than by its first snapshot_seq.
+	var sameFingerprint string
+	if err := store.db.QueryRow(`SELECT fingerprint FROM behavior_proposals`).Scan(&sameFingerprint); err != nil {
+		t.Fatal(err)
+	}
 	llm.content = other
 	if _, err := store.db.Exec(`DELETE FROM behavior_events WHERE batch_id IS NULL`); err != nil {
 		t.Fatal(err)
@@ -349,7 +355,7 @@ func TestSameIntentKeepsOneProposalAndADifferentIntentAddsAnother(t *testing.T) 
 		t.Fatal(err)
 	}
 	before := body
-	if err := store.db.QueryRow(`SELECT body FROM behavior_proposals WHERE snapshot_seq = 1`).Scan(&before); err != nil {
+	if err := store.db.QueryRow(`SELECT body FROM behavior_proposals WHERE fingerprint = ?`, sameFingerprint).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
 	quotesBefore := strings.Count(before, "LuckyAgent window focused")
@@ -357,7 +363,7 @@ func TestSameIntentKeepsOneProposalAndADifferentIntentAddsAnother(t *testing.T) 
 		t.Fatal(err)
 	}
 	var after string
-	if err := store.db.QueryRow(`SELECT body FROM behavior_proposals WHERE snapshot_seq = 1`).Scan(&after); err != nil {
+	if err := store.db.QueryRow(`SELECT body FROM behavior_proposals WHERE fingerprint = ?`, sameFingerprint).Scan(&after); err != nil {
 		t.Fatal(err)
 	}
 	if after != before || strings.Count(after, "LuckyAgent window focused") != quotesBefore {

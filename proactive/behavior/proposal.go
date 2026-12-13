@@ -177,11 +177,28 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	// and return the stored proposal id. A second merge of the same quote
 	// does not grow the list.
 	var storedID, storedBody string
+	var storedOpen int
 	err = tx.QueryRowContext(ctx, `
-		SELECT proposal_id, body FROM behavior_proposals
-		WHERE scope_id = ? AND fingerprint = ?`, scopeID, rowFingerprint).Scan(&storedID, &storedBody)
+		SELECT proposal_id, body, open FROM behavior_proposals
+		WHERE scope_id = ? AND fingerprint = ?`, scopeID, rowFingerprint).Scan(&storedID, &storedBody, &storedOpen)
 	if err != nil {
 		return ResearchProposal{}, false, err
+	}
+	if storedOpen == 0 {
+		// A closed proposal does not absorb a new occurrence: merging into it
+		// would leave the open list empty. Reopen the row as a fresh proposal.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE behavior_proposals SET proposal_id = ?, snapshot_seq = ?, body = ?, open = 1
+			WHERE scope_id = ? AND fingerprint = ?`,
+			proposal.ProposalID, seq, string(body), scopeID, rowFingerprint); err != nil {
+			return ResearchProposal{}, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return ResearchProposal{}, false, err
+		}
+		committed = true
+		proposal.Outcome = OutcomeCreated
+		return proposal, true, nil
 	}
 	var stored ResearchProposal
 	if err := json.Unmarshal([]byte(storedBody), &stored); err != nil {
@@ -210,14 +227,19 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	stored.ProposalID = storedID
 	stored.MergeIntoExisting = true
 	stored.Outcome = OutcomeMerged
+	// The proposal is live on this head. Move it off the snapshot that first
+	// produced it, which may already have expired.
+	if seq > stored.SnapshotSeq {
+		stored.SnapshotSeq = seq
+	}
 	merged, err := json.Marshal(stored)
 	if err != nil {
 		return ResearchProposal{}, false, err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE behavior_proposals SET body = ?
+		UPDATE behavior_proposals SET body = ?, snapshot_seq = MAX(snapshot_seq, ?)
 		WHERE scope_id = ? AND fingerprint = ?`,
-		string(merged), scopeID, rowFingerprint); err != nil {
+		string(merged), seq, scopeID, rowFingerprint); err != nil {
 		return ResearchProposal{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -314,17 +336,49 @@ func (intent Intent) Acceptance() []string {
 	return intent.AcceptanceCriteria
 }
 
+// CloseProposal sets open=0 for the proposal identified by proposalID or
+// fingerprint. Missing rows are a no-op, and a second close stays open=0.
+// Callers in the app enqueue path must call this when the task is blocked or
+// expired, and when the user rejects the proposal. Those states are not
+// written in this package. Validity itself is not a column here: an open row
+// whose intent_snapshots.valid_until is already past is omitted by
+// ListProposals(openOnly=true) without a separate close.
+func (s *Store) CloseProposal(ctx context.Context, scopeID, id string) error {
+	if s == nil || s.db == nil {
+		return errors.New("behavior: store is required")
+	}
+	id = strings.TrimSpace(id)
+	if strings.TrimSpace(scopeID) == "" || id == "" {
+		return errors.New("behavior: scope_id and proposal id are required")
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE behavior_proposals SET open = 0
+		WHERE scope_id = ? AND (proposal_id = ? OR fingerprint = ?)`,
+		scopeID, id, id)
+	return err
+}
+
 // ListProposals returns persisted research proposals for scopeID.
+// openOnly keeps rows with open=1 whose snapshot valid_until is still after
+// now. valid_until lives on intent_snapshots, matched by snapshot_seq, not on
+// the proposal row.
 func (s *Store) ListProposals(ctx context.Context, scopeID string, openOnly bool) ([]ResearchProposal, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("behavior: store is required")
 	}
 	query := `SELECT body, proposal_id, snapshot_seq FROM behavior_proposals WHERE scope_id = ?`
+	args := []any{scopeID}
 	if openOnly {
-		query += ` AND open = 1`
+		query += ` AND open = 1 AND EXISTS (
+			SELECT 1 FROM intent_snapshots AS s
+			WHERE s.scope_id = behavior_proposals.scope_id
+			  AND s.seq = behavior_proposals.snapshot_seq
+			  AND s.valid_until > ?
+		)`
+		args = append(args, utc(time.Now().UTC()))
 	}
 	query += ` ORDER BY snapshot_seq DESC`
-	rows, err := s.db.QueryContext(ctx, query, scopeID)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
