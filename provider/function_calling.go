@@ -23,6 +23,9 @@ type CallOptions struct {
 	Tools        []map[string]any // OpenAI function calling 工具定义
 	ToolChoice   any              // "auto" | "none" | {"type":"function","function":{"name":"xxx"}}
 	MaxToolCalls int              // 单次响应最大工具调用数（0 = 不限制）
+	// ReasoningEffort 覆盖本次请求的思考强度。空值沿用配置。
+	// 只在端点拒绝关闭思考后，用 low 重试一次时填写。
+	ReasoningEffort string
 }
 
 // ChatWithOptions 发送消息并获取完整响应（支持 function calling）
