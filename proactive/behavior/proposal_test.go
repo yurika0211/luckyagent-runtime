@@ -502,3 +502,41 @@ func TestClosedProposalDoesNotAbsorbNewOccurrence(t *testing.T) {
 		t.Fatalf("rows = %d err=%v", rows, err)
 	}
 }
+
+func TestClosedLegacyFingerprintRowIsReopenedNotDuplicated(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	headForProposal(t, store, "user-1", 1)
+	intent := Intent{
+		Project: "Desk", Goal: "fix the build", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the failing crate"}, Evidence: []string{"e1"},
+	}
+	old := legacyRow(t, store, "user-1", 1, intent)
+	if err := store.CloseProposal(ctx, "user-1", old.ProposalID); err != nil {
+		t.Fatal(err)
+	}
+	headForProposal(t, store, "user-1", 2)
+	intent.Evidence = []string{"e2"}
+	again, ok, err := store.Opportunity(ctx, "user-1", 2, intent)
+	if err != nil || !ok || again.Outcome != OutcomeCreated || again.SnapshotSeq != 2 {
+		t.Fatalf("closed legacy row not reopened: %+v ok=%v err=%v", again, ok, err)
+	}
+	var rows int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM behavior_proposals`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("rows = %d err=%v", rows, err)
+	}
+	listed, err := store.ListProposals(ctx, "user-1", true)
+	if err != nil || len(listed) != 1 || listed[0].ProposalID != again.ProposalID {
+		t.Fatalf("reopened legacy proposal not listed: %+v err=%v", listed, err)
+	}
+	// A later occurrence merges into the reopened row and moves it to the new head.
+	headForProposal(t, store, "user-1", 3)
+	intent.Evidence = []string{"e3"}
+	merged, ok, err := store.Opportunity(ctx, "user-1", 3, intent)
+	if err != nil || !ok || merged.Outcome != OutcomeMerged || merged.ProposalID != again.ProposalID || merged.SnapshotSeq != 3 {
+		t.Fatalf("occurrence after reopen: %+v ok=%v err=%v", merged, ok, err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM behavior_proposals`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("rows after merge = %d err=%v", rows, err)
+	}
+}
