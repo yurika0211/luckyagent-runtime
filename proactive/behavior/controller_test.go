@@ -221,7 +221,7 @@ func TestSameIntentKeepsOneProposalAndADifferentIntentAddsAnother(t *testing.T) 
 	}`
 	llm := &recordingProvider{content: same}
 	model := &ProviderModel{Provider: llm, Store: store, IntentValid: time.Hour, ObservedUntil: now}
-	size, tokens, conc := 1, 1000, 1
+	size, tokens, conc := 1, 2000, 1
 	ttl, valid, task := time.Hour, time.Hour, time.Hour
 	settings := Settings{
 		Enabled: true, BatchSize: &size, EventTTL: &ttl, IntentValid: &valid,
@@ -319,6 +319,27 @@ func TestSameIntentKeepsOneProposalAndADifferentIntentAddsAnother(t *testing.T) 
 		t.Fatal(err)
 	}
 	record("other-1", "LuckyAgent window blurred", now.Add(3*time.Second))
+	if err := controller.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Question is not part of the fingerprint. Same project and goal merge
+	// into the open proposal instead of inserting a second row.
+	if controller.LastOutcome() != OutcomeMerged {
+		t.Fatalf("rewritten question outcome = %s last=%v", controller.LastOutcome(), controller.LastError())
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM behavior_proposals`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("rewritten question rows=%d err=%v", rows, err)
+	}
+	different := `{
+		"project":"desktop","goal":"notice a blur","question":"which window was blurred",
+		"confidence":0.9,"evidence":["LuckyAgent window blurred"],
+		"acceptance_criteria":["proposal quotes the blur"]
+	}`
+	llm.content = different
+	if _, err := store.db.Exec(`DELETE FROM behavior_events WHERE batch_id IS NULL`); err != nil {
+		t.Fatal(err)
+	}
+	record("other-2", "LuckyAgent window blurred", now.Add(4*time.Second))
 	if err := controller.RunOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
