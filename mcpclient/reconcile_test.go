@@ -2,7 +2,9 @@ package mcpclient
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"reflect"
 	"sync/atomic"
 	"testing"
 )
@@ -80,6 +82,98 @@ func TestReconcileKeepsCatalogWhenConnectFails(t *testing.T) {
 	}
 	if _, ok := mgr.Configured().Servers["bad"]; ok {
 		t.Fatal("rejected server stayed in the reconnect catalog")
+	}
+}
+
+func TestReconcileRestoresConnectionsWhenConnectFails(t *testing.T) {
+	keepURL := startHTTP(t, fixtureServer(), true, nil)
+	goneURL := startHTTP(t, fixtureServer(), true, nil)
+	editedURL := startHTTP(t, fixtureServer(), true, nil)
+	mgr := NewManager(Config{Servers: map[string]ServerConfig{
+		"keep":   {URL: keepURL},
+		"gone":   {URL: goneURL},
+		"edited": {URL: keepURL},
+	}}, nil)
+	t.Cleanup(func() { _ = mgr.Close() })
+	var published atomic.Int32
+	if err := mgr.SetPublisher(func([]ToolDescriptor) error { published.Add(1); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	goneRef := toolRefNamed(t, mgr, "gone", "echo")
+	editedRef := toolRefNamed(t, mgr, "edited", "echo")
+	statusBefore := mgr.Status()
+	publishedBefore := published.Load()
+
+	// "gone" is removed and "edited" is replaced before "zbad" fails to dial.
+	err := mgr.Reconcile(context.Background(), Config{Servers: map[string]ServerConfig{
+		"keep":   {URL: keepURL},
+		"edited": {URL: editedURL},
+		"zbad":   {URL: "http://127.0.0.1:1"},
+	}})
+	if err == nil {
+		t.Fatal("failed dial reported success")
+	}
+	if _, callErr := mgr.CallTool(context.Background(), goneRef, map[string]any{"value": "ok"}); callErr != nil {
+		t.Fatalf("removed server was disconnected by a rejected reload: %v", callErr)
+	}
+	if _, callErr := mgr.CallTool(context.Background(), editedRef, map[string]any{"value": "ok"}); callErr != nil {
+		t.Fatalf("edited server lost its previous session (stale ref %v): %v", editedRef, callErr)
+	}
+	if got := mgr.Status(); !reflect.DeepEqual(got, statusBefore) {
+		t.Fatalf("connection state changed:\nbefore %#v\nafter  %#v", statusBefore, got)
+	}
+	if published.Load() != publishedBefore {
+		t.Fatal("a rejected reload published a tool catalog")
+	}
+	servers := mgr.Configured().Servers
+	if servers["gone"].URL != goneURL || servers["edited"].URL != keepURL {
+		t.Fatalf("catalog was not restored: %#v", servers)
+	}
+	if _, ok := servers["zbad"]; ok {
+		t.Fatal("rejected server stayed in the reconnect catalog")
+	}
+}
+
+func TestReconcileRestoresConnectionsWhenPublishFails(t *testing.T) {
+	keepURL := startHTTP(t, fixtureServer(), true, nil)
+	goneURL := startHTTP(t, fixtureServer(), true, nil)
+	addedURL := startHTTP(t, fixtureServer(), true, nil)
+	mgr := NewManager(Config{Servers: map[string]ServerConfig{"keep": {URL: keepURL}, "gone": {URL: goneURL}}}, nil)
+	t.Cleanup(func() { _ = mgr.Close() })
+	var reject atomic.Bool
+	if err := mgr.SetPublisher(func([]ToolDescriptor) error {
+		if reject.Load() {
+			return errors.New("catalog rejected")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	goneRef := toolRefNamed(t, mgr, "gone", "echo")
+	statusBefore := mgr.Status()
+	reject.Store(true)
+	err := mgr.Reconcile(context.Background(), Config{Servers: map[string]ServerConfig{
+		"keep":  {URL: keepURL},
+		"added": {URL: addedURL},
+	}})
+	if err == nil {
+		t.Fatal("rejected catalog reported success")
+	}
+	if _, callErr := mgr.CallTool(context.Background(), goneRef, map[string]any{"value": "ok"}); callErr != nil {
+		t.Fatalf("removed server was disconnected by a rejected reload: %v", callErr)
+	}
+	if got := mgr.Status(); !reflect.DeepEqual(got, statusBefore) {
+		t.Fatalf("connection state changed:\nbefore %#v\nafter  %#v", statusBefore, got)
+	}
+	servers := mgr.Configured().Servers
+	if _, ok := servers["added"]; ok || servers["gone"].URL != goneURL {
+		t.Fatalf("catalog was not restored: %#v", servers)
 	}
 }
 

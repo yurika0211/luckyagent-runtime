@@ -1,45 +1,60 @@
 package config
 
-import "reflect"
-
-func appendUnique(dst []string, name string) []string {
-	for _, existing := range dst {
-		if existing == name {
-			return dst
-		}
-	}
-	return append(dst, name)
-}
-
-func serverNeedsRestart(oldCfg, newCfg ServerConfig) bool {
-	oldCopy, newCopy := oldCfg, newCfg
-	oldCopy.LogLevel, newCopy.LogLevel = "", ""
-	oldCopy.LogFormat, newCopy.LogFormat = "", ""
-	return !reflect.DeepEqual(oldCopy, newCopy)
-}
+import (
+	"reflect"
+	"slices"
+)
 
 func embeddingNeedsRestart(oldCfg, newCfg EmbeddingConfig) bool {
 	return oldCfg.Model != newCfg.Model || oldCfg.Dimension != newCfg.Dimension || oldCfg.APIKey != newCfg.APIKey || oldCfg.APIBase != newCfg.APIBase
 }
 
+// The helpers below split a section into the fields a running process re-reads
+// and the fields that were copied into a service when it started. Only the
+// re-read fields are reported as hot.
+
+// midterm_expire_days is the one memory field read on each maintenance run.
 func memoryNeedsRestart(oldCfg, newCfg MemoryConfig) bool {
-	return oldCfg.Backend != newCfg.Backend || oldCfg.Tidal.StorePath != newCfg.Tidal.StorePath
+	oldCfg.MidTermExpireDays, newCfg.MidTermExpireDays = 0, 0
+	return !reflect.DeepEqual(oldCfg, newCfg)
 }
 
-func autonomyNeedsRestart(oldCfg, newCfg AutonomyConfig) bool {
-	oldCopy, newCopy := oldCfg, newCfg
-	oldCopy.Heartbeat, newCopy.Heartbeat = AutonomyHeartbeatConfig{}, AutonomyHeartbeatConfig{}
-	return !reflect.DeepEqual(oldCopy, newCopy)
+// MaxConsecutiveObserveOnly is read from the live snapshot on each computer
+// observation. Filesystem roots, computer backend and capture settings are
+// copied into tool services when they are built.
+func toolsNeedRestart(oldCfg, newCfg ToolsConfig) bool {
+	if !slices.Equal(oldCfg.Filesystem.AllowedReadRoots, newCfg.Filesystem.AllowedReadRoots) || !slices.Equal(oldCfg.Filesystem.AllowedWriteRoots, newCfg.Filesystem.AllowedWriteRoots) {
+		return true
+	}
+	oldCfg.Filesystem, newCfg.Filesystem = FilesystemToolConfig{}, FilesystemToolConfig{}
+	oldCfg.ComputerUse.MaxConsecutiveObserveOnly, newCfg.ComputerUse.MaxConsecutiveObserveOnly = 0, 0
+	return !reflect.DeepEqual(oldCfg, newCfg)
 }
 
-func proactiveNeedsRestart(oldCfg, newCfg ProactiveConfig) bool {
-	return oldCfg.StorePath != newCfg.StorePath || oldCfg.Controller != newCfg.Controller
+// The context window is built once from max_tokens, context.max_context_tokens
+// and context_budget.reserved_ratio. The other context settings are read live.
+func contextWindowNeedsRestart(oldCfg, newCfg *Config) bool {
+	return oldCfg.MaxTokens != newCfg.MaxTokens || oldCfg.Context.MaxContextTokens != newCfg.Context.MaxContextTokens || oldCfg.ContextBudget.ReservedRatio != newCfg.ContextBudget.ReservedRatio
 }
 
-// classifyReload splits a config change into fields the next request can read
-// and fields that keep their current process binding until restart.
-// A group is named once. Storage paths, embedding identity, listener
-// addresses, gateway leases and worker-pool shape stay restart-required.
+// requestRuntimeChanged ignores the context-window fields, which cannot be
+// applied without a restart.
+func requestRuntimeChanged(oldCfg, newCfg *Config) bool {
+	a, b := *oldCfg, *newCfg
+	a.MaxTokens, b.MaxTokens = 0, 0
+	a.Context.MaxContextTokens, b.Context.MaxContextTokens = 0, 0
+	a.ContextBudget.ReservedRatio, b.ContextBudget.ReservedRatio = 0, 0
+	return a.Temperature != b.Temperature || !reflect.DeepEqual(a.Limits, b.Limits) || !reflect.DeepEqual(a.Retry, b.Retry) || !reflect.DeepEqual(a.CircuitBreaker, b.CircuitBreaker) || !reflect.DeepEqual(a.RateLimit, b.RateLimit) || !reflect.DeepEqual(a.Context, b.Context) || !reflect.DeepEqual(a.Agent, b.Agent) || !reflect.DeepEqual(a.ModelRouter, b.ModelRouter) || !reflect.DeepEqual(a.Hooks, b.Hooks) || !reflect.DeepEqual(a.ToolTrace, b.ToolTrace) || a.StreamMode != b.StreamMode || !reflect.DeepEqual(a.ContextBudget, b.ContextBudget)
+}
+
+// classifyReload splits a config change into fields a running process applies
+// and fields that keep their start-up binding until restart. A group is named
+// once. A field is hot only when the application reads the live snapshot or
+// rebuilds its consumer on reload: provider and middleware, hooks, media,
+// MCP servers, SOUL.md and skills, plus the few live-read fields named in the
+// helpers above. Everything copied into a service at start-up, such as tool
+// policy, search and OpenCLI, RAG, memory stores, delegate, autonomy,
+// proactive and the log setup, is restart-required under runtime_services.
 func classifyReload(oldCfg, newCfg *Config) (hotReloaded, restartRequired []string) {
 	if oldCfg == nil || newCfg == nil {
 		return nil, nil
@@ -50,7 +65,7 @@ func classifyReload(oldCfg, newCfg *Config) (hotReloaded, restartRequired []stri
 	if !reflect.DeepEqual(oldCfg.Fallbacks, newCfg.Fallbacks) || !reflect.DeepEqual(oldCfg.CustomModels, newCfg.CustomModels) {
 		hotReloaded = append(hotReloaded, "provider_runtime")
 	}
-	if oldCfg.MaxTokens != newCfg.MaxTokens || oldCfg.Temperature != newCfg.Temperature || !reflect.DeepEqual(oldCfg.Limits, newCfg.Limits) || !reflect.DeepEqual(oldCfg.Retry, newCfg.Retry) || !reflect.DeepEqual(oldCfg.CircuitBreaker, newCfg.CircuitBreaker) || !reflect.DeepEqual(oldCfg.RateLimit, newCfg.RateLimit) || !reflect.DeepEqual(oldCfg.Context, newCfg.Context) || !reflect.DeepEqual(oldCfg.Agent, newCfg.Agent) || !reflect.DeepEqual(oldCfg.ModelRouter, newCfg.ModelRouter) || !reflect.DeepEqual(oldCfg.Hooks, newCfg.Hooks) || !reflect.DeepEqual(oldCfg.ToolTrace, newCfg.ToolTrace) || oldCfg.StreamMode != newCfg.StreamMode || !reflect.DeepEqual(oldCfg.ContextBudget, newCfg.ContextBudget) {
+	if requestRuntimeChanged(oldCfg, newCfg) {
 		hotReloaded = append(hotReloaded, "request_runtime")
 	}
 	if oldCfg.SoulPath != newCfg.SoulPath {
@@ -62,42 +77,34 @@ func classifyReload(oldCfg, newCfg *Config) (hotReloaded, restartRequired []stri
 	if !reflect.DeepEqual(oldCfg.Multimodal, newCfg.Multimodal) || !reflect.DeepEqual(oldCfg.ImageGeneration, newCfg.ImageGeneration) || !reflect.DeepEqual(oldCfg.TTS, newCfg.TTS) {
 		hotReloaded = append(hotReloaded, "media")
 	}
-	if !reflect.DeepEqual(oldCfg.WebSearch, newCfg.WebSearch) || !reflect.DeepEqual(oldCfg.OpenCLI, newCfg.OpenCLI) {
-		hotReloaded = append(hotReloaded, "external_tools")
-	}
-	if !reflect.DeepEqual(oldCfg.Tools, newCfg.Tools) {
+	if oldCfg.Tools.ComputerUse.MaxConsecutiveObserveOnly != newCfg.Tools.ComputerUse.MaxConsecutiveObserveOnly {
 		hotReloaded = append(hotReloaded, "tools")
 	}
-	if !reflect.DeepEqual(oldCfg.RAG, newCfg.RAG) {
-		hotReloaded = append(hotReloaded, "rag")
-	}
-	if !memoryNeedsRestart(oldCfg.Memory, newCfg.Memory) && !reflect.DeepEqual(oldCfg.Memory, newCfg.Memory) {
+	if oldCfg.Memory.MidTermExpireDays != newCfg.Memory.MidTermExpireDays {
 		hotReloaded = append(hotReloaded, "memory")
-	}
-	if !reflect.DeepEqual(oldCfg.Delegate, newCfg.Delegate) {
-		hotReloaded = append(hotReloaded, "delegate")
-	}
-	if !reflect.DeepEqual(oldCfg.Autonomy.Heartbeat, newCfg.Autonomy.Heartbeat) || (!proactiveNeedsRestart(oldCfg.Proactive, newCfg.Proactive) && !reflect.DeepEqual(oldCfg.Proactive, newCfg.Proactive)) {
-		hotReloaded = append(hotReloaded, "background_policy")
 	}
 	if !reflect.DeepEqual(oldCfg.MCP, newCfg.MCP) {
 		hotReloaded = append(hotReloaded, "mcp")
 	}
-	if oldCfg.Server.LogLevel != newCfg.Server.LogLevel || oldCfg.Server.LogFormat != newCfg.Server.LogFormat {
-		hotReloaded = append(hotReloaded, "server_log")
-	}
 
-	if serverNeedsRestart(oldCfg.Server, newCfg.Server) {
+	if !reflect.DeepEqual(oldCfg.Server, newCfg.Server) {
 		restartRequired = append(restartRequired, "server")
 	}
 	if !reflect.DeepEqual(oldCfg.MsgGateway, newCfg.MsgGateway) {
 		restartRequired = append(restartRequired, "msg_gateway")
 	}
-	if embeddingNeedsRestart(oldCfg.Embedding, newCfg.Embedding) || memoryNeedsRestart(oldCfg.Memory, newCfg.Memory) || proactiveNeedsRestart(oldCfg.Proactive, newCfg.Proactive) || !reflect.DeepEqual(oldCfg.Extra, newCfg.Extra) {
+	if embeddingNeedsRestart(oldCfg.Embedding, newCfg.Embedding) ||
+		memoryNeedsRestart(oldCfg.Memory, newCfg.Memory) ||
+		toolsNeedRestart(oldCfg.Tools, newCfg.Tools) ||
+		contextWindowNeedsRestart(oldCfg, newCfg) ||
+		!reflect.DeepEqual(oldCfg.WebSearch, newCfg.WebSearch) ||
+		!reflect.DeepEqual(oldCfg.OpenCLI, newCfg.OpenCLI) ||
+		!reflect.DeepEqual(oldCfg.RAG, newCfg.RAG) ||
+		!reflect.DeepEqual(oldCfg.Delegate, newCfg.Delegate) ||
+		!reflect.DeepEqual(oldCfg.Autonomy, newCfg.Autonomy) ||
+		!reflect.DeepEqual(oldCfg.Proactive, newCfg.Proactive) ||
+		!reflect.DeepEqual(oldCfg.Extra, newCfg.Extra) {
 		restartRequired = append(restartRequired, "runtime_services")
-	}
-	if autonomyNeedsRestart(oldCfg.Autonomy, newCfg.Autonomy) {
-		restartRequired = appendUnique(restartRequired, "runtime_services")
 	}
 	return hotReloaded, restartRequired
 }

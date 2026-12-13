@@ -115,7 +115,7 @@ func TestFilesystemWriteRootsSnapshotsAreIndependentAndRequireRestart(t *testing
 		t.Fatal("Clone shares the write roots backing slice")
 	}
 	hot, restart := ReloadClassification(second, copy)
-	if !slices.Contains(hot, "tools") || slices.Contains(restart, "runtime_services") || slices.Contains(restart, "server") {
-		t.Fatalf("write-root updates are tool policy for the next call: hot=%v restart=%v", hot, restart)
+	if slices.Contains(hot, "tools") || !slices.Contains(restart, "runtime_services") {
+		t.Fatalf("write roots are copied into tool services at start-up and need a restart: hot=%v restart=%v", hot, restart)
 	}
 }
