@@ -142,6 +142,88 @@ func TestMissingSnapshotCreatesNoProposal(t *testing.T) {
 	}
 }
 
+func TestCloseProposalDropsItFromOpenList(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	headForProposal(t, store, "user-1", 1)
+	created, ok, err := store.Opportunity(ctx, "user-1", 1, Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the failing crate"},
+	})
+	if err != nil || !ok {
+		t.Fatalf("create: %+v ok=%v err=%v", created, ok, err)
+	}
+	var open int
+	if err := store.db.QueryRow(`SELECT open FROM behavior_proposals WHERE proposal_id = ?`, created.ProposalID).Scan(&open); err != nil {
+		t.Fatal(err)
+	}
+	if open != 1 {
+		t.Fatalf("open after insert = %d", open)
+	}
+	listed, err := store.ListProposals(ctx, "user-1", true)
+	if err != nil || len(listed) != 1 || listed[0].ProposalID != created.ProposalID {
+		t.Fatalf("open list after insert = %+v err=%v", listed, err)
+	}
+	if err := store.CloseProposal(ctx, "user-1", created.ProposalID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`SELECT open FROM behavior_proposals WHERE proposal_id = ?`, created.ProposalID).Scan(&open); err != nil {
+		t.Fatal(err)
+	}
+	if open != 0 {
+		t.Fatalf("open after close = %d", open)
+	}
+	listed, err = store.ListProposals(ctx, "user-1", true)
+	if err != nil || len(listed) != 0 {
+		t.Fatalf("open list after close = %+v err=%v", listed, err)
+	}
+	all, err := store.ListProposals(ctx, "user-1", false)
+	if err != nil || len(all) != 1 {
+		t.Fatalf("closed proposal left the full list: %+v err=%v", all, err)
+	}
+	if err := store.CloseProposal(ctx, "user-1", created.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`SELECT open FROM behavior_proposals WHERE proposal_id = ?`, created.ProposalID).Scan(&open); err != nil {
+		t.Fatal(err)
+	}
+	if open != 0 {
+		t.Fatalf("second close changed open to %d", open)
+	}
+}
+
+func TestExpiredSnapshotIsNotAnOpenProposal(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	headForProposal(t, store, "user-1", 1)
+	created, ok, err := store.Opportunity(ctx, "user-1", 1, Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does the snapshot expire",
+		AcceptanceCriteria: []string{"name the deadline"},
+	})
+	if err != nil || !ok {
+		t.Fatalf("create: %+v ok=%v err=%v", created, ok, err)
+	}
+	past := utc(time.Now().UTC().Add(-time.Minute))
+	if _, err := store.db.Exec(`UPDATE intent_snapshots SET valid_until = ? WHERE scope_id = ? AND seq = 1`, past, "user-1"); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := store.ListProposals(ctx, "user-1", true)
+	if err != nil || len(listed) != 0 {
+		t.Fatalf("expired proposal stayed open: %+v err=%v", listed, err)
+	}
+	var open int
+	if err := store.db.QueryRow(`SELECT open FROM behavior_proposals WHERE proposal_id = ?`, created.ProposalID).Scan(&open); err != nil {
+		t.Fatal(err)
+	}
+	if open != 1 {
+		t.Fatalf("expiry filter wrote open = %d", open)
+	}
+	all, err := store.ListProposals(ctx, "user-1", false)
+	if err != nil || len(all) != 1 || all[0].ProposalID != created.ProposalID {
+		t.Fatalf("expired proposal missing from full list: %+v err=%v", all, err)
+	}
+}
+
 func TestUnknownIntentProducesNoProposal(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
@@ -154,5 +236,72 @@ func TestUnknownIntentProducesNoProposal(t *testing.T) {
 	}
 	if proposal, ok, err := store.Opportunity(ctx, "user-1", 3, Intent{Question: "what changed"}); ok || err != nil {
 		t.Fatalf("intent without acceptance produced %+v err=%v", proposal, err)
+	}
+}
+
+func TestMergeMovesProposalOffExpiredSnapshot(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	intent := Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the failing crate"}, Evidence: []string{"e1"},
+	}
+	headForProposal(t, store, "user-1", 1)
+	created, ok, err := store.Opportunity(ctx, "user-1", 1, intent)
+	if err != nil || !ok {
+		t.Fatalf("create: %+v ok=%v err=%v", created, ok, err)
+	}
+	// Head moves to seq 2 and the first snapshot expires.
+	headForProposal(t, store, "user-1", 2)
+	past := utc(time.Now().UTC().Add(-time.Minute))
+	if _, err := store.db.Exec(`UPDATE intent_snapshots SET valid_until = ? WHERE scope_id = ? AND seq = 1`, past, "user-1"); err != nil {
+		t.Fatal(err)
+	}
+	intent.Evidence = []string{"e2"}
+	merged, ok, err := store.Opportunity(ctx, "user-1", 2, intent)
+	if err != nil || !ok || merged.Outcome != OutcomeMerged || merged.ProposalID != created.ProposalID || merged.SnapshotSeq != 2 {
+		t.Fatalf("merge: %+v ok=%v err=%v", merged, ok, err)
+	}
+	var seq uint64
+	if err := store.db.QueryRow(`SELECT snapshot_seq FROM behavior_proposals`).Scan(&seq); err != nil || seq != 2 {
+		t.Fatalf("stored snapshot_seq = %d err=%v", seq, err)
+	}
+	listed, err := store.ListProposals(ctx, "user-1", true)
+	if err != nil || len(listed) != 1 || listed[0].ProposalID != created.ProposalID || listed[0].SnapshotSeq != 2 {
+		t.Fatalf("active proposal missing from open list: %+v err=%v", listed, err)
+	}
+}
+
+func TestClosedProposalDoesNotAbsorbNewOccurrence(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	intent := Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the failing crate"}, Evidence: []string{"e1"},
+	}
+	headForProposal(t, store, "user-1", 1)
+	first, ok, err := store.Opportunity(ctx, "user-1", 1, intent)
+	if err != nil || !ok {
+		t.Fatalf("create: %+v ok=%v err=%v", first, ok, err)
+	}
+	if err := store.CloseProposal(ctx, "user-1", first.ProposalID); err != nil {
+		t.Fatal(err)
+	}
+	headForProposal(t, store, "user-1", 2)
+	intent.Evidence = []string{"e2"}
+	again, ok, err := store.Opportunity(ctx, "user-1", 2, intent)
+	if err != nil || !ok || again.Outcome != OutcomeCreated || again.MergeIntoExisting || again.SnapshotSeq != 2 {
+		t.Fatalf("closed proposal absorbed the new occurrence: %+v ok=%v err=%v", again, ok, err)
+	}
+	listed, err := store.ListProposals(ctx, "user-1", true)
+	if err != nil || len(listed) != 1 || listed[0].ProposalID != again.ProposalID {
+		t.Fatalf("new occurrence not in open list: %+v err=%v", listed, err)
+	}
+	if len(listed[0].Evidence) != 1 || listed[0].Evidence[0] != "e2" {
+		t.Fatalf("reopened proposal carried stale evidence: %+v", listed[0].Evidence)
+	}
+	var rows int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM behavior_proposals`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("rows = %d err=%v", rows, err)
 	}
 }
