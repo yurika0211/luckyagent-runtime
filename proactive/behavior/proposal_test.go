@@ -238,3 +238,70 @@ func TestUnknownIntentProducesNoProposal(t *testing.T) {
 		t.Fatalf("intent without acceptance produced %+v err=%v", proposal, err)
 	}
 }
+
+func TestMergeMovesProposalOffExpiredSnapshot(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	intent := Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the failing crate"}, Evidence: []string{"e1"},
+	}
+	headForProposal(t, store, "user-1", 1)
+	created, ok, err := store.Opportunity(ctx, "user-1", 1, intent)
+	if err != nil || !ok {
+		t.Fatalf("create: %+v ok=%v err=%v", created, ok, err)
+	}
+	// Head moves to seq 2 and the first snapshot expires.
+	headForProposal(t, store, "user-1", 2)
+	past := utc(time.Now().UTC().Add(-time.Minute))
+	if _, err := store.db.Exec(`UPDATE intent_snapshots SET valid_until = ? WHERE scope_id = ? AND seq = 1`, past, "user-1"); err != nil {
+		t.Fatal(err)
+	}
+	intent.Evidence = []string{"e2"}
+	merged, ok, err := store.Opportunity(ctx, "user-1", 2, intent)
+	if err != nil || !ok || merged.Outcome != OutcomeMerged || merged.ProposalID != created.ProposalID || merged.SnapshotSeq != 2 {
+		t.Fatalf("merge: %+v ok=%v err=%v", merged, ok, err)
+	}
+	var seq uint64
+	if err := store.db.QueryRow(`SELECT snapshot_seq FROM behavior_proposals`).Scan(&seq); err != nil || seq != 2 {
+		t.Fatalf("stored snapshot_seq = %d err=%v", seq, err)
+	}
+	listed, err := store.ListProposals(ctx, "user-1", true)
+	if err != nil || len(listed) != 1 || listed[0].ProposalID != created.ProposalID || listed[0].SnapshotSeq != 2 {
+		t.Fatalf("active proposal missing from open list: %+v err=%v", listed, err)
+	}
+}
+
+func TestClosedProposalDoesNotAbsorbNewOccurrence(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	intent := Intent{
+		Project: "desk", Goal: "fix the build", Question: "why does cargo test fail",
+		AcceptanceCriteria: []string{"name the failing crate"}, Evidence: []string{"e1"},
+	}
+	headForProposal(t, store, "user-1", 1)
+	first, ok, err := store.Opportunity(ctx, "user-1", 1, intent)
+	if err != nil || !ok {
+		t.Fatalf("create: %+v ok=%v err=%v", first, ok, err)
+	}
+	if err := store.CloseProposal(ctx, "user-1", first.ProposalID); err != nil {
+		t.Fatal(err)
+	}
+	headForProposal(t, store, "user-1", 2)
+	intent.Evidence = []string{"e2"}
+	again, ok, err := store.Opportunity(ctx, "user-1", 2, intent)
+	if err != nil || !ok || again.Outcome != OutcomeCreated || again.MergeIntoExisting || again.SnapshotSeq != 2 {
+		t.Fatalf("closed proposal absorbed the new occurrence: %+v ok=%v err=%v", again, ok, err)
+	}
+	listed, err := store.ListProposals(ctx, "user-1", true)
+	if err != nil || len(listed) != 1 || listed[0].ProposalID != again.ProposalID {
+		t.Fatalf("new occurrence not in open list: %+v err=%v", listed, err)
+	}
+	if len(listed[0].Evidence) != 1 || listed[0].Evidence[0] != "e2" {
+		t.Fatalf("reopened proposal carried stale evidence: %+v", listed[0].Evidence)
+	}
+	var rows int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM behavior_proposals`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("rows = %d err=%v", rows, err)
+	}
+}

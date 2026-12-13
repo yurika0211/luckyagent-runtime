@@ -164,11 +164,28 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	// and return the stored proposal id. A second merge of the same quote
 	// does not grow the list.
 	var storedID, storedBody string
+	var storedOpen int
 	err = tx.QueryRowContext(ctx, `
-		SELECT proposal_id, body FROM behavior_proposals
-		WHERE scope_id = ? AND fingerprint = ?`, scopeID, fingerprint).Scan(&storedID, &storedBody)
+		SELECT proposal_id, body, open FROM behavior_proposals
+		WHERE scope_id = ? AND fingerprint = ?`, scopeID, fingerprint).Scan(&storedID, &storedBody, &storedOpen)
 	if err != nil {
 		return ResearchProposal{}, false, err
+	}
+	if storedOpen == 0 {
+		// A closed proposal does not absorb a new occurrence: merging into it
+		// would leave the open list empty. Reopen the row as a fresh proposal.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE behavior_proposals SET proposal_id = ?, snapshot_seq = ?, body = ?, open = 1
+			WHERE scope_id = ? AND fingerprint = ?`,
+			proposal.ProposalID, seq, string(body), scopeID, fingerprint); err != nil {
+			return ResearchProposal{}, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return ResearchProposal{}, false, err
+		}
+		committed = true
+		proposal.Outcome = OutcomeCreated
+		return proposal, true, nil
 	}
 	var stored ResearchProposal
 	if err := json.Unmarshal([]byte(storedBody), &stored); err != nil {
@@ -188,14 +205,19 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	stored.MergeIntoExisting = true
 	stored.Outcome = OutcomeMerged
 	stored.ProposalID = storedID
+	// The proposal is live on this head. Move it off the snapshot that first
+	// produced it, which may already have expired.
+	if seq > stored.SnapshotSeq {
+		stored.SnapshotSeq = seq
+	}
 	merged, err := json.Marshal(stored)
 	if err != nil {
 		return ResearchProposal{}, false, err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE behavior_proposals SET body = ?
+		UPDATE behavior_proposals SET body = ?, snapshot_seq = MAX(snapshot_seq, ?)
 		WHERE scope_id = ? AND fingerprint = ?`,
-		string(merged), scopeID, fingerprint); err != nil {
+		string(merged), seq, scopeID, fingerprint); err != nil {
 		return ResearchProposal{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
