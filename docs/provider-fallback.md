@@ -9,8 +9,12 @@ four fields and never print the credential itself.
 `reasoning_effort: none` is sent as configured. It is only valid on endpoints
 that allow thinking to be turned off. When Chat Completions or Responses
 returns HTTP 400 `does not support disabling thinking`, that request is sent
-once more with `low`. A request that already used `low` or a higher effort is
-not changed, and the API error is returned. An unset effort is omitted.
+once more with `low`, and the endpoint and model are remembered for the life
+of the process so later `none` requests go out as `low` without the failed
+first attempt. The memory is not saved to disk; a restart tries `none` again.
+Only `none` is changed. `minimal`, `low` and higher efforts are sent as
+configured, and a rejection of them is returned as the API error. Other 400s
+are never retried. An unset effort is omitted.
 
 ## Model errors
 

@@ -288,6 +288,7 @@ func toResponsesToolChoice(choice any) any {
 }
 
 func callOpenAIResponses(ctx context.Context, cfg Config, messages []Message, opts CallOptions) (*Response, error) {
+	opts = withRememberedThinkingEffort(cfg, opts)
 	normalizedMessages := normalizeToolProtocolMessages(messages)
 	if len(normalizedMessages) != len(messages) {
 		log.Printf("[provider] normalized tool protocol messages (responses): before=%d after=%d", len(messages), len(normalizedMessages))
@@ -419,6 +420,7 @@ func convertResponsesUsage(usage *responsesUsage) *UsageDetails {
 }
 
 func callOpenAIResponsesStream(ctx context.Context, cfg Config, messages []Message, opts CallOptions) (<-chan StreamChunk, error) {
+	opts = withRememberedThinkingEffort(cfg, opts)
 	normalizedMessages := normalizeToolProtocolMessages(messages)
 	if len(normalizedMessages) != len(messages) {
 		log.Printf("[provider] normalized tool protocol messages (responses stream): before=%d after=%d", len(messages), len(normalizedMessages))

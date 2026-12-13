@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	jsoniter "github.com/json-iterator/go"
@@ -520,6 +521,7 @@ func callOpenAI(ctx context.Context, cfg Config, messages []Message, opts CallOp
 	if err := validateOpenAIProtocol(cfg.LlmProvider.Protocol); err != nil {
 		return nil, err
 	}
+	opts = withRememberedThinkingEffort(cfg, opts)
 	if usesResponsesAPI(cfg.LlmProvider.Protocol) {
 		return callOpenAIResponses(ctx, cfg, messages, opts)
 	}
@@ -699,6 +701,14 @@ func isReasoningContentRequiredError(statusCode int, body []byte) bool {
 	return strings.Contains(msg, "reasoning_content") && strings.Contains(msg, "thinking") && strings.Contains(msg, "must")
 }
 
+// thinkingDisabledRejections 记住已经拒绝过「关闭思考」的端点与模型，
+// 只在本进程内有效。键由 thinkingDisabledKey 生成。
+var thinkingDisabledRejections sync.Map
+
+func thinkingDisabledKey(cfg Config) string {
+	return strings.TrimRight(strings.TrimSpace(cfg.LlmProvider.BaseURL), "/") + "\x00" + strings.TrimSpace(cfg.LlmProvider.Model)
+}
+
 // requestReasoningEffort 取本次请求实际发送的思考强度。
 // 调用选项优先于配置。auto 与空值省略字段。none 原样发送，
 // 只有端点明确拒绝关闭思考时才改档。
@@ -707,6 +717,19 @@ func requestReasoningEffort(cfg Config, opts CallOptions) string {
 		return effort
 	}
 	return normalizedReasoningEffort(cfg.LlmProvider.ReasoningEffort)
+}
+
+// withRememberedThinkingEffort 在该端点与模型已经拒绝过 none 时，把本次请求
+// 直接改成 low。改写写进 opts，这样请求发出后按实际发送的档位判断是否重试，
+// 不会被并发请求刚写入的记录影响。
+func withRememberedThinkingEffort(cfg Config, opts CallOptions) CallOptions {
+	if requestReasoningEffort(cfg, opts) != "none" {
+		return opts
+	}
+	if _, rejected := thinkingDisabledRejections.Load(thinkingDisabledKey(cfg)); rejected {
+		opts.ReasoningEffort = "low"
+	}
+	return opts
 }
 
 // isThinkingDisabledRejected 识别「模型不允许关闭思考」的 400。
@@ -719,13 +742,15 @@ func isThinkingDisabledRejected(statusCode int, body []byte) bool {
 	return strings.Contains(msg, "does not support disabling thinking")
 }
 
-// thinkingDisabledRetryOptions 把被拒的关闭思考改成该端点的最低档 low，只重试一次。
-// 已经在用 low 或更高档时不再改请求。
+// thinkingDisabledRetryOptions 把被拒的 none 改成该端点的最低档 low，只重试一次，
+// 并记住这个端点与模型，之后的请求不再先发一次 none。
+// 只处理 none：minimal 是另一档有效强度，端点对它的拒绝不是这条文案，
+// 也不该被悄悄改成 low。已经在用 low 或更高档时不再改请求。
 func thinkingDisabledRetryOptions(cfg Config, opts CallOptions) (CallOptions, bool) {
-	sent := requestReasoningEffort(cfg, opts)
-	if sent != "none" && sent != "minimal" {
+	if requestReasoningEffort(cfg, opts) != "none" {
 		return opts, false
 	}
+	thinkingDisabledRejections.Store(thinkingDisabledKey(cfg), struct{}{})
 	opts.ReasoningEffort = "low"
 	return opts, true
 }
@@ -845,6 +870,7 @@ func callOpenAIStream(ctx context.Context, cfg Config, messages []Message, opts 
 	if err := validateOpenAIProtocol(cfg.LlmProvider.Protocol); err != nil {
 		return nil, err
 	}
+	opts = withRememberedThinkingEffort(cfg, opts)
 	if usesResponsesAPI(cfg.LlmProvider.Protocol) {
 		return callOpenAIResponsesStream(ctx, cfg, messages, opts)
 	}
