@@ -124,27 +124,12 @@ func (m *Manager) Connect(ctx context.Context, name string, cfg ServerConfig) er
 	if cfg.Disabled {
 		return m.disconnectLocked(name, "disabled", cfg.Kind())
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout(cfg))
-	defer cancel()
-	session, err := dial(ctx, cfg, m.resolve)
+	next, stage, err := m.open(ctx, name, cfg)
 	if err != nil {
-		m.recordFailure(name, cfg, "connection failed")
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("MCP server %q: connection failed", name)
+		m.recordFailure(name, cfg, stage)
+		return err
 	}
-	m.generation++
-	tools, err := discover(ctx, session, name, m.generation)
-	if err != nil {
-		_ = session.Close()
-		m.recordFailure(name, cfg, "tool discovery failed")
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("MCP server %q: tool discovery failed", name)
-	}
-	next := &connection{config: cfg, session: session, tools: tools, status: ServerStatus{Name: name, Transport: cfg.Kind(), State: "connected", ToolCount: len(tools), Generation: m.generation}}
+	session := next.session
 	m.mu.Lock()
 	old := m.connections[name]
 	m.connections[name] = next
@@ -168,6 +153,33 @@ func (m *Manager) Connect(ctx context.Context, name string, cfg ServerConfig) er
 	}
 	go m.watchConnection(name, session)
 	return nil
+}
+
+// open dials cfg and discovers its tools without touching m.connections, so a
+// caller can hold the result until it decides to publish it. The caller holds
+// m.operations. On failure stage names the step that failed.
+func (m *Manager) open(ctx context.Context, name string, cfg ServerConfig) (conn *connection, stage string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout(cfg))
+	defer cancel()
+	session, err := dial(ctx, cfg, m.resolve)
+	if err != nil {
+		stage = "connection failed"
+		if ctx.Err() != nil {
+			return nil, stage, ctx.Err()
+		}
+		return nil, stage, fmt.Errorf("MCP server %q: %s", name, stage)
+	}
+	m.generation++
+	tools, err := discover(ctx, session, name, m.generation)
+	if err != nil {
+		_ = session.Close()
+		stage = "tool discovery failed"
+		if ctx.Err() != nil {
+			return nil, stage, ctx.Err()
+		}
+		return nil, stage, fmt.Errorf("MCP server %q: %s", name, stage)
+	}
+	return &connection{config: cfg, session: session, tools: tools, status: ServerStatus{Name: name, Transport: cfg.Kind(), State: "connected", ToolCount: len(tools), Generation: m.generation}}, "", nil
 }
 
 func (m *Manager) watchConnection(name string, session *mcp.ClientSession) {

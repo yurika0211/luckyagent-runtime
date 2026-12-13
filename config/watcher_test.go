@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -322,5 +323,8 @@ func TestReloadClassificationSeparatesRestartRequiredSettings(t *testing.T) {
 	}
 	if len(restartRequired) != 3 || restartRequired[0] != "server" || restartRequired[1] != "msg_gateway" || restartRequired[2] != "runtime_services" {
 		t.Fatalf("unexpected restart-required groups %#v", restartRequired)
+	}
+	if slices.Contains(hotReloaded, "delegate") {
+		t.Fatalf("delegate settings are bound at start-up, hot %#v", hotReloaded)
 	}
 }
