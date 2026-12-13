@@ -29,6 +29,10 @@ type ResearchProposal struct {
 	// Outcome names why this call wrote, merged, or wrote nothing.
 	// consumed on the snapshot is not this value.
 	Outcome string
+	// OtherQuestions holds questions from later occurrences of the same
+	// project and goal that differ from Question. The first question stays
+	// primary.
+	OtherQuestions []string `json:",omitempty"`
 }
 
 const (
@@ -123,7 +127,7 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	if mode != ActionInvestigate {
 		mode = ActionResearch
 	}
-	fingerprint := Fingerprint(intent)
+	fingerprint := ProposalFingerprint(intent)
 	proposal := ResearchProposal{
 		ProposalID:     fingerprint + ":" + itoa(seq),
 		Fingerprint:    fingerprint,
@@ -140,17 +144,26 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	if err != nil {
 		return ResearchProposal{}, false, err
 	}
-	res, err := tx.ExecContext(ctx, `
-		INSERT INTO behavior_proposals (scope_id, fingerprint, proposal_id, snapshot_seq, body, open)
-		VALUES (?, ?, ?, ?, ?, 1)
-		ON CONFLICT(scope_id, fingerprint) DO NOTHING`,
-		scopeID, fingerprint, proposal.ProposalID, seq, string(body))
+	// A row written before the question left the fingerprint is stored under
+	// the old key. Merge into it instead of inserting a second row.
+	rowFingerprint, err := legacyProposalFingerprint(ctx, tx, scopeID, fingerprint)
 	if err != nil {
 		return ResearchProposal{}, false, err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return ResearchProposal{}, false, err
+	var n int64
+	if rowFingerprint == "" {
+		rowFingerprint = fingerprint
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO behavior_proposals (scope_id, fingerprint, proposal_id, snapshot_seq, body, open)
+			VALUES (?, ?, ?, ?, ?, 1)
+			ON CONFLICT(scope_id, fingerprint) DO NOTHING`,
+			scopeID, fingerprint, proposal.ProposalID, seq, string(body))
+		if err != nil {
+			return ResearchProposal{}, false, err
+		}
+		if n, err = res.RowsAffected(); err != nil {
+			return ResearchProposal{}, false, err
+		}
 	}
 	if n == 1 {
 		if err := tx.Commit(); err != nil {
@@ -166,7 +179,7 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	var storedID, storedBody string
 	err = tx.QueryRowContext(ctx, `
 		SELECT proposal_id, body FROM behavior_proposals
-		WHERE scope_id = ? AND fingerprint = ?`, scopeID, fingerprint).Scan(&storedID, &storedBody)
+		WHERE scope_id = ? AND fingerprint = ?`, scopeID, rowFingerprint).Scan(&storedID, &storedBody)
 	if err != nil {
 		return ResearchProposal{}, false, err
 	}
@@ -185,6 +198,15 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 		seen[item] = true
 		stored.Evidence = append(stored.Evidence, item)
 	}
+	// Keep a different question from the same goal. The stored question stays
+	// primary, and a repeat of any known question does not grow the list.
+	knownQuestions := map[string]bool{normalizeText(stored.Question): true}
+	for _, item := range stored.OtherQuestions {
+		knownQuestions[normalizeText(item)] = true
+	}
+	if q := proposal.Question; q != "" && !knownQuestions[q] {
+		stored.OtherQuestions = append(stored.OtherQuestions, q)
+	}
 	stored.ProposalID = storedID
 	stored.MergeIntoExisting = true
 	stored.Outcome = OutcomeMerged
@@ -195,7 +217,7 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE behavior_proposals SET body = ?
 		WHERE scope_id = ? AND fingerprint = ?`,
-		string(merged), scopeID, fingerprint); err != nil {
+		string(merged), scopeID, rowFingerprint); err != nil {
 		return ResearchProposal{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -205,29 +227,68 @@ func (s *Store) OpportunityAt(ctx context.Context, scopeID string, seq uint64, i
 	return stored, true, nil
 }
 
-// Fingerprint is the stable project plus a stable object when the intent has
-// one, otherwise the normalized goal. Question is a rewrite of the same
-// opportunity and does not participate. Intent has no separate object field
-// (no file path, issue number, or target), so the key is project and goal.
-// A different project or a different normalized goal does not share a
-// fingerprint. Normalization is TrimSpace, collapsed whitespace, and trimmed
-// edge punctuation — not semantic similarity.
-func Fingerprint(intent Intent) string {
-	sum := sha256.Sum256([]byte(normalizeText(intent.Project) + "\n" + normalizeGoal(intent.Goal)))
+// ProposalFingerprint is the normalized project and goal. Question is a
+// rewrite of the same opportunity and does not participate. Intent has no
+// separate object field (no file path, issue number, or target), so the key is
+// project and goal. Normalization is case folding and collapsed whitespace.
+// It does not trim punctuation or symbols: "audit C++", "audit C#" and
+// "fix C" stay distinct. This is not semantic similarity.
+func ProposalFingerprint(intent Intent) string {
+	sum := sha256.Sum256([]byte(normalizeText(intent.Project) + "\n" + normalizeText(intent.Goal)))
 	return hex.EncodeToString(sum[:])
+}
+
+// Fingerprint is the normalized project, goal, and question. It is the key
+// proposals were stored under before question left the fingerprint, and is
+// kept so existing callers still compile and rows written under it stay
+// readable.
+//
+// Deprecated: use ProposalFingerprint. New proposals are keyed on project and
+// goal only.
+func Fingerprint(project, goal, question string) string {
+	sum := sha256.Sum256([]byte(normalizeText(project) + "\n" + normalizeText(goal) + "\n" + normalizeText(question)))
+	return hex.EncodeToString(sum[:])
+}
+
+// legacyProposalFingerprint finds the stored key of a proposal written before
+// question left the fingerprint, for the project and goal behind
+// fingerprint. It returns "" when a row already exists under fingerprint or
+// no legacy row matches. An open row is preferred over a closed one, then the
+// newest snapshot.
+func legacyProposalFingerprint(ctx context.Context, tx *sql.Tx, scopeID, fingerprint string) (string, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT fingerprint, body FROM behavior_proposals
+		WHERE scope_id = ? ORDER BY open DESC, snapshot_seq DESC`, scopeID)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	found := ""
+	for rows.Next() {
+		var key, rawBody string
+		if err := rows.Scan(&key, &rawBody); err != nil {
+			return "", err
+		}
+		if key == fingerprint {
+			return "", nil
+		}
+		if found != "" {
+			continue
+		}
+		var prop ResearchProposal
+		if err := json.Unmarshal([]byte(rawBody), &prop); err != nil {
+			continue
+		}
+		if ProposalFingerprint(Intent{Project: prop.Project, Goal: prop.Goal}) == fingerprint {
+			found = key
+		}
+	}
+	return found, rows.Err()
 }
 
 func normalizeText(text string) string {
 	fields := strings.FieldsFunc(strings.ToLower(text), unicode.IsSpace)
 	return strings.Join(fields, " ")
-}
-
-func normalizeGoal(text string) string {
-	return strings.TrimFunc(normalizeText(text), isEdgePunct)
-}
-
-func isEdgePunct(r rune) bool {
-	return unicode.IsPunct(r) || unicode.IsSymbol(r)
 }
 
 func itoa(n uint64) string {

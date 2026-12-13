@@ -3,6 +3,7 @@ package behavior
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -170,10 +171,10 @@ func (s *Store) MatchProposalHead(ctx context.Context, scopeID, proposalID strin
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	var fp string
+	var fp, proposalBody string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT fingerprint FROM behavior_proposals
-		WHERE scope_id = ? AND proposal_id = ?`, scopeID, proposalID).Scan(&fp)
+		SELECT fingerprint, body FROM behavior_proposals
+		WHERE scope_id = ? AND proposal_id = ?`, scopeID, proposalID).Scan(&fp, &proposalBody)
 	if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(fp) == "" {
 		return false, 0, nil
 	}
@@ -204,11 +205,18 @@ func (s *Store) MatchProposalHead(ctx context.Context, scopeID, proposalID strin
 	if err != nil {
 		return false, 0, err
 	}
+	var prop ResearchProposal
+	bodyFP := ""
+	if json.Unmarshal([]byte(proposalBody), &prop) == nil && (prop.Project != "" || prop.Goal != "") {
+		bodyFP = ProposalFingerprint(Intent{Project: prop.Project, Goal: prop.Goal})
+	}
 	for _, intent := range intents {
 		if intent.Unknown {
 			continue
 		}
-		if Fingerprint(intent) == fp {
+		// A proposal stored before question left the fingerprint carries the
+		// old key. Its project and goal still identify the same intent.
+		if got := ProposalFingerprint(intent); got == fp || got == bodyFP {
 			return true, headSeq, nil
 		}
 	}
@@ -226,7 +234,7 @@ func intentsShareFingerprint(bodyA, bodyB string) bool {
 		if in.Unknown {
 			continue
 		}
-		if fp := Fingerprint(in); fp != "" {
+		if fp := ProposalFingerprint(in); fp != "" {
 			fps[fp] = true
 		}
 	}
@@ -234,7 +242,7 @@ func intentsShareFingerprint(bodyA, bodyB string) bool {
 		if in.Unknown {
 			continue
 		}
-		if fps[Fingerprint(in)] {
+		if fps[ProposalFingerprint(in)] {
 			return true
 		}
 	}
