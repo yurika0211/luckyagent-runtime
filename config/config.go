@@ -11,7 +11,6 @@ import (
 
 	"github.com/yurika0211/luckyagent-runtime/mcpclient"
 	toolcomputer "github.com/yurika0211/luckyagent-tools/computer"
-	toolopencli "github.com/yurika0211/luckyagent-tools/opencli"
 )
 
 // Config 代表 LuckyAgent 的运行时配置
@@ -42,9 +41,6 @@ type Config struct {
 
 	// Web 搜索配置
 	WebSearch WebSearchConfig `json:"web_search,omitempty"`
-
-	// OpenCLI 内容抽取配置
-	OpenCLI OpenCLIConfig `json:"opencli,omitempty"`
 
 	MCP mcpclient.Config `json:"mcp,omitempty"`
 
@@ -986,9 +982,6 @@ type WebSearchConfig struct {
 	Proxy      string `json:"proxy,omitempty"`       // HTTP/SOCKS5 代理
 }
 
-// OpenCLIConfig is shared with the standalone tool module.
-type OpenCLIConfig = toolopencli.Config
-
 // FallbackEntry 是降级链中的一个节点配置
 type FallbackEntry struct {
 	Provider         string `json:"provider"`
@@ -1088,14 +1081,6 @@ func DefaultConfig() *Config {
 		WebSearch: WebSearchConfig{
 			Provider:   "brave",
 			MaxResults: 5,
-		},
-		OpenCLI: OpenCLIConfig{
-			Enabled:            false,
-			Command:            "opencli",
-			Args:               []string{"web", "read", "--url", "{url}", "--stdout", "true", "--download-images", "false", "-f", "md"},
-			TimeoutSeconds:     20,
-			MaxChars:           50000,
-			FallbackToWebFetch: true,
 		},
 		Multimodal: MultimodalConfig{
 			Provider:           "openai",
@@ -2503,22 +2488,6 @@ func (m *Manager) Set(key, value string) error {
 		m.config.WebSearch.MaxResults = n
 	case "web_search.proxy":
 		m.config.WebSearch.Proxy = value
-	case "opencli.enabled":
-		m.config.OpenCLI.Enabled = parseBool(value)
-	case "opencli.command":
-		m.config.OpenCLI.Command = value
-	case "opencli.args":
-		m.config.OpenCLI.Args = splitCSV(value)
-	case "opencli.timeout_seconds":
-		var n int
-		fmt.Sscanf(value, "%d", &n)
-		m.config.OpenCLI.TimeoutSeconds = n
-	case "opencli.max_chars":
-		var n int
-		fmt.Sscanf(value, "%d", &n)
-		m.config.OpenCLI.MaxChars = n
-	case "opencli.fallback_to_web_fetch":
-		m.config.OpenCLI.FallbackToWebFetch = parseBool(value)
 	case "stream_mode":
 		m.config.StreamMode = value
 	case "memory.tidal.enabled":

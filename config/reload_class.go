@@ -53,7 +53,7 @@ func requestRuntimeChanged(oldCfg, newCfg *Config) bool {
 // rebuilds its consumer on reload: provider and middleware, hooks, media,
 // MCP servers, SOUL.md and skills, plus the few live-read fields named in the
 // helpers above. Everything copied into a service at start-up, such as tool
-// policy, search and OpenCLI, RAG, memory stores, delegate, autonomy,
+// policy, search, RAG, memory stores, delegate, autonomy,
 // proactive and the log setup, is restart-required under runtime_services.
 func classifyReload(oldCfg, newCfg *Config) (hotReloaded, restartRequired []string) {
 	if oldCfg == nil || newCfg == nil {
@@ -98,7 +98,6 @@ func classifyReload(oldCfg, newCfg *Config) (hotReloaded, restartRequired []stri
 		toolsNeedRestart(oldCfg.Tools, newCfg.Tools) ||
 		contextWindowNeedsRestart(oldCfg, newCfg) ||
 		!reflect.DeepEqual(oldCfg.WebSearch, newCfg.WebSearch) ||
-		!reflect.DeepEqual(oldCfg.OpenCLI, newCfg.OpenCLI) ||
 		!reflect.DeepEqual(oldCfg.RAG, newCfg.RAG) ||
 		!reflect.DeepEqual(oldCfg.Delegate, newCfg.Delegate) ||
 		!reflect.DeepEqual(oldCfg.Autonomy, newCfg.Autonomy) ||

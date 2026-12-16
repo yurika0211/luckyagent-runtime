@@ -51,7 +51,6 @@ func TestStartupBoundFieldsRequireRestart(t *testing.T) {
 		{"read roots", func(c *Config) { c.Tools.Filesystem.AllowedReadRoots = []string{"/tmp"} }},
 		{"computer backend", func(c *Config) { c.Tools.ComputerUse.Enabled = !c.Tools.ComputerUse.Enabled }},
 		{"web search", func(c *Config) { c.WebSearch.MaxResults = 3 }},
-		{"opencli", func(c *Config) { c.OpenCLI.Command = "other" }},
 		{"rag", func(c *Config) { c.RAG.TopK = 9 }},
 		{"memory turns", func(c *Config) { c.Memory.ShortTermMaxTurns = 4 }},
 		{"memory summaries", func(c *Config) { c.Memory.MidTermMaxSummaries = 4 }},

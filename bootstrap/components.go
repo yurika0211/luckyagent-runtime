@@ -71,7 +71,6 @@ func Open(cfg *config.Manager, injected *memory.Runtime) (_ *Components, err err
 		}
 	}()
 	ApplyWebSearchEnv(cfg)
-	ApplyOpenCLIEnv(cfg)
 	c := cfg.Get()
 	if err = c.ValidateProactive(); err != nil {
 		return nil, err
