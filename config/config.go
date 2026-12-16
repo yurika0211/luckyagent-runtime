@@ -169,6 +169,30 @@ type ToolsConfig struct {
 	ComputerUse ComputerUseToolConfig `json:"computer_use,omitempty"`
 }
 
+// UnmarshalJSON accepts both the simplified boolean switch ("computer_use": true)
+// and the full object form ("computer_use": {"enabled": true, ...}).
+func (t *ToolsConfig) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Filesystem  FilesystemToolConfig `json:"filesystem,omitempty"`
+		ComputerUse json.RawMessage      `json:"computer_use,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	t.Filesystem = raw.Filesystem
+	if trimmed := strings.TrimSpace(string(raw.ComputerUse)); trimmed != "" && trimmed != "null" {
+		var enabled bool
+		if err := json.Unmarshal([]byte(trimmed), &enabled); err == nil {
+			t.ComputerUse.Enabled = enabled
+			return nil
+		}
+		if err := json.Unmarshal([]byte(trimmed), &t.ComputerUse); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type ToolTraceConfig struct {
 	Templates map[string]string `json:"templates,omitempty"`
 }
@@ -1285,9 +1309,8 @@ func DefaultConfig() *Config {
 			Filesystem: FilesystemToolConfig{AllowedWriteRoots: []string{}},
 			ComputerUse: ComputerUseToolConfig{
 				Enabled:                   false,
-				Mode:                      "observe",
+				Mode:                      "assist",
 				Backend:                   "auto",
-				AllowedSources:            []string{"cli", "tui"},
 				RequireApproval:           true,
 				MaxSteps:                  50,
 				TimeoutSeconds:            300,
@@ -1302,7 +1325,7 @@ func DefaultConfig() *Config {
 				KeepFrames:                2,
 				FrameTTLSeconds:           600,
 				RetainFrames:              2,
-				AllowTextInput:            false,
+				AllowTextInput:            true,
 				AllowHighRiskActions:      false,
 			},
 		},
@@ -2883,7 +2906,7 @@ func (m *Manager) Set(key, value string) error {
 		m.config.Tools.Filesystem.AllowedReadRoots = splitCSV(value)
 	case "tools.filesystem.allowed_write_roots":
 		m.config.Tools.Filesystem.AllowedWriteRoots = splitCSV(value)
-	case "tools.computer_use.enabled":
+	case "tools.computer_use", "tools.computer_use.enabled":
 		m.config.Tools.ComputerUse.Enabled = parseBool(value)
 	case "tools.computer_use.mode":
 		m.config.Tools.ComputerUse.Mode = value
