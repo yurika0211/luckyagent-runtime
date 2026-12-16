@@ -648,11 +648,50 @@ func TestDefaultComputerUsePolicy(t *testing.T) {
 	if cfg.Enabled {
 		t.Fatal("computer use must be disabled by default")
 	}
-	if cfg.Mode != "observe" || cfg.Backend != "auto" || !cfg.RequireApproval {
+	if cfg.Mode != "assist" || cfg.Backend != "auto" || !cfg.RequireApproval || !cfg.AllowTextInput {
 		t.Fatalf("unexpected default computer policy: %#v", cfg)
+	}
+	if len(cfg.AllowedSources) != 0 {
+		t.Fatalf("expected empty allowed_sources by default so all channels work, got %#v", cfg.AllowedSources)
 	}
 	if cfg.MaxSteps <= 0 || cfg.TimeoutSeconds <= 0 || cfg.StepTimeoutSeconds <= 0 || cfg.KeepFrames <= 0 || cfg.FrameTTLSeconds <= 0 {
 		t.Fatalf("unexpected default computer limits: %#v", cfg)
+	}
+}
+
+func TestParseConfigDataComputerUseBoolShorthand(t *testing.T) {
+	cfg, err := parseConfigData([]byte(`{"tools":{"computer_use":true}}`))
+	if err != nil {
+		t.Fatalf("parseConfigData(true): %v", err)
+	}
+	cu := cfg.Tools.ComputerUse
+	if !cu.Enabled || cu.Mode != "assist" || cu.Backend != "auto" || !cu.AllowTextInput {
+		t.Fatalf("unexpected computer use defaults for bool true: %#v", cu)
+	}
+	if len(cu.AllowedSources) != 0 {
+		t.Fatalf("expected empty allowed_sources, got %#v", cu.AllowedSources)
+	}
+
+	cfgOff, err := parseConfigData([]byte(`{"tools":{"computer_use":false}}`))
+	if err != nil {
+		t.Fatalf("parseConfigData(false): %v", err)
+	}
+	if cfgOff.Tools.ComputerUse.Enabled {
+		t.Fatalf("expected computer use disabled for bool false: %#v", cfgOff.Tools.ComputerUse)
+	}
+}
+
+func TestManagerSetComputerUseSingleSwitch(t *testing.T) {
+	mgr, err := NewManagerWithDir(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewManagerWithDir: %v", err)
+	}
+	if err := mgr.Set("tools.computer_use", "true"); err != nil {
+		t.Fatalf("Set(tools.computer_use): %v", err)
+	}
+	cu := mgr.Get().Tools.ComputerUse
+	if !cu.Enabled || cu.Mode != "assist" || cu.Backend != "auto" || !cu.AllowTextInput {
+		t.Fatalf("unexpected single-switch config: %#v", cu)
 	}
 }
 
