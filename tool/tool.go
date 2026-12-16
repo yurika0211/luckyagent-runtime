@@ -124,9 +124,6 @@ var NewUsageTracker = toolkit.NewUsageTracker
 var NormalizeRoot = toolkit.NormalizeRoot
 
 type Observation = toolkit.Observation
-type OpenCLIConfig = toolkit.OpenCLIConfig
-
-var OpenCLITool = toolkit.OpenCLITool
 
 type OutputCompressConfig = toolkit.OutputCompressConfig
 

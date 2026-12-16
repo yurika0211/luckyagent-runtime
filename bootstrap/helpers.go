@@ -749,19 +749,11 @@ func InitSupportRuntime(c *config.Config, mem memory.ToolBackend, ragMgr *rag.RA
 
 	delegateMgr := tool.NewDelegateManager(BuildDelegateRuntimeConfig(c))
 	imageGenDefaults, ttsDefaults := media.ImageDefaults, media.TtsDefaults
-	opencliCfg := &tool.OpenCLIConfig{
-		Enabled:            c.OpenCLI.Enabled,
-		Command:            c.OpenCLI.Command,
-		Args:               append([]string(nil), c.OpenCLI.Args...),
-		TimeoutSeconds:     c.OpenCLI.TimeoutSeconds,
-		MaxChars:           c.OpenCLI.MaxChars,
-		FallbackToWebFetch: c.OpenCLI.FallbackToWebFetch,
-	}
 	filesystemPolicy := tool.FilesystemPolicy{
 		AllowedReadRoots:  append([]string(nil), c.Tools.Filesystem.AllowedReadRoots...),
 		AllowedWriteRoots: append([]string(nil), c.Tools.Filesystem.AllowedWriteRoots...),
 	}
-	toolServices := tool.NewServices(searchCfg, opencliCfg, "", mediaProcessor, imageGenerator, imageGenDefaults, speechSynthesizer, ttsDefaults, mem, ragMgr, delegateMgr, filesystemPolicy)
+	toolServices := tool.NewServices(searchCfg, nil, "", mediaProcessor, imageGenerator, imageGenDefaults, speechSynthesizer, ttsDefaults, mem, ragMgr, delegateMgr, filesystemPolicy)
 
 	contextWin := contextx.NewContextWindow(contextx.WindowConfig{
 		MaxTokens:            ContextTokensFor(c),
@@ -1148,31 +1140,6 @@ func ApplyWebSearchEnv(cfg *config.Manager) {
 		if v := os.Getenv("LH_WEB_SEARCH_PROXY"); v != "" {
 			_ = cfg.Set("web_search.proxy", v)
 		}
-	}
-}
-
-// ApplyOpenCLIEnv 从环境变量覆盖 opencli 配置。
-/*
-ApplyOpenCLIEnv 使用环境变量补全 opencli 相关配置。
-*/
-func ApplyOpenCLIEnv(cfg *config.Manager) {
-	if v := os.Getenv("LH_OPENCLI_ENABLED"); v != "" {
-		_ = cfg.Set("opencli.enabled", v)
-	}
-	if v := os.Getenv("LH_OPENCLI_COMMAND"); v != "" {
-		_ = cfg.Set("opencli.command", v)
-	}
-	if v := os.Getenv("LH_OPENCLI_ARGS"); v != "" {
-		_ = cfg.Set("opencli.args", v)
-	}
-	if v := os.Getenv("LH_OPENCLI_TIMEOUT_SECONDS"); v != "" {
-		_ = cfg.Set("opencli.timeout_seconds", v)
-	}
-	if v := os.Getenv("LH_OPENCLI_MAX_CHARS"); v != "" {
-		_ = cfg.Set("opencli.max_chars", v)
-	}
-	if v := os.Getenv("LH_OPENCLI_FALLBACK_TO_WEB_FETCH"); v != "" {
-		_ = cfg.Set("opencli.fallback_to_web_fetch", v)
 	}
 }
 
