@@ -224,7 +224,7 @@ type LlmProviderConfig struct {
 	APIKey           string `json:"api_key,omitempty"`
 	BaseURL          string `json:"base_url,omitempty"`
 	Model            string `json:"model,omitempty"`
-	Protocol         string `json:"protocol,omitempty"`          // chat_completions (default) or responses
+	Protocol         string `json:"protocol,omitempty"`          // chat_completions (default), responses, or auto
 	ReasoningSummary string `json:"reasoning_summary,omitempty"` // Responses API reasoning.summary verbosity: "", "auto", "concise", "detailed"
 	ReasoningEffort  string `json:"reasoning_effort,omitempty"`  // Reasoning effort: auto, none, minimal, low, medium, high, xhigh
 	PromptCacheKey   string `json:"prompt_cache_key,omitempty"`  // Optional cache namespace for compatible OpenAI endpoints.
