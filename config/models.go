@@ -62,7 +62,7 @@ func SupportsReasoningEffort(provider, protocol string) bool {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
-	case "", "chat", "chat-completion", "chat-completions", "chat_completion", "chat_completions", "response", "responses":
+	case "", "auto", "chat", "chat-completion", "chat-completions", "chat_completion", "chat_completions", "response", "responses":
 		return true
 	default:
 		return false

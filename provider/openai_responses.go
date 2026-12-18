@@ -325,7 +325,7 @@ func callOpenAIResponses(ctx context.Context, cfg Config, messages []Message, op
 				return callOpenAIResponses(ctx, cfg, normalizedMessages, retryOpts)
 			}
 		}
-		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(respBody))
+		return nil, &responsesHTTPError{status: resp.StatusCode, body: respBody}
 	}
 
 	var response responsesAPIResponse
@@ -452,7 +452,7 @@ func callOpenAIResponsesStream(ctx context.Context, cfg Config, messages []Messa
 				return callOpenAIResponsesStream(ctx, cfg, normalizedMessages, retryOpts)
 			}
 		}
-		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(respBody))
+		return nil, &responsesHTTPError{status: resp.StatusCode, body: respBody}
 	}
 	capture.writeResponseMeta(resp.StatusCode, resp.Header)
 

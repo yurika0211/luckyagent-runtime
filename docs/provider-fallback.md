@@ -4,6 +4,19 @@ A fallback chain tries configured models in order. Each node is identified by
 provider name, model, endpoint and a short credential hash. Logs print those
 four fields and never print the credential itself.
 
+## OpenAI protocol selection
+
+Set `models.endpoints.chat.protocol: auto` (or `protocol: auto` on an OpenAI-compatible
+fallback node) to try Responses on the first request. A clear rejection of the
+Responses endpoint retries that request through Chat Completions. The provider
+instance remembers the choice for later streaming and non-streaming calls. A
+provider rebuilt with a new configuration starts selection again.
+
+Model errors, timeouts, and empty replies use the existing error and recovery
+paths. Once a stream starts, the provider will not replay it on another protocol.
+An unset `protocol` uses Chat Completions. Explicit `responses` or
+`chat_completions` pins the protocol.
+
 ## Thinking effort
 
 `reasoning_effort: none` is sent as configured. It is only valid on endpoints
@@ -14,7 +27,7 @@ of the process so later `none` requests go out as `low` without the failed
 first attempt. The memory is not saved to disk; a restart tries `none` again.
 Only `none` is changed. `minimal`, `low` and higher efforts are sent as
 configured, and a rejection of them is returned as the API error. Other 400s
-are never retried. An unset effort is omitted.
+do not change the effort setting. An unset effort is omitted.
 
 ## Model errors
 

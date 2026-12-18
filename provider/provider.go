@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/yurika0211/luckyagent-runtime/config"
@@ -342,7 +343,8 @@ func (r *Registry) Close() error {
 // --- OpenAI Provider ---
 
 type openAIBaseProvider struct {
-	cfg Config
+	cfg                 Config
+	chatCompletionsOnly atomic.Bool
 }
 
 func newOpenAIBaseProvider(cfg Config) openAIBaseProvider {
@@ -361,21 +363,21 @@ func (p *openAIBaseProvider) Model() string {
 }
 
 func (p *openAIBaseProvider) Chat(ctx context.Context, messages []Message) (*Response, error) {
-	return callOpenAI(ctx, p.cfg, messages, CallOptions{})
+	return p.ChatWithOptions(ctx, messages, CallOptions{})
 }
 
 func (p *openAIBaseProvider) ChatStream(ctx context.Context, messages []Message) (<-chan StreamChunk, error) {
-	return callOpenAIStream(ctx, p.cfg, messages, CallOptions{})
+	return p.ChatStreamWithOptions(ctx, messages, CallOptions{})
 }
 
 // ChatWithOptions 发送消息（支持 function calling）
 func (p *openAIBaseProvider) ChatWithOptions(ctx context.Context, messages []Message, opts CallOptions) (*Response, error) {
-	return callOpenAI(ctx, p.cfg, messages, opts)
+	return callWithOpenAIProtocol(ctx, p.cfg, &p.chatCompletionsOnly, messages, opts, callOpenAI)
 }
 
 // ChatStreamWithOptions 发送消息流式（支持 function calling）
 func (p *openAIBaseProvider) ChatStreamWithOptions(ctx context.Context, messages []Message, opts CallOptions) (<-chan StreamChunk, error) {
-	return callOpenAIStream(ctx, p.cfg, messages, opts)
+	return callWithOpenAIProtocol(ctx, p.cfg, &p.chatCompletionsOnly, messages, opts, callOpenAIStream)
 }
 
 type OpenAIProvider struct {
