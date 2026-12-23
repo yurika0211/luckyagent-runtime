@@ -612,8 +612,12 @@ func (s *Store) InsertAuthorized(ctx context.Context, event BehaviorEvent) (bool
 
 // SealPolicy configures episode-aware sealing across authorized sources.
 type SealPolicy struct {
-	BatchSize    int
-	MaxWindow    time.Duration
+	BatchSize int
+	// MaxWindow is a hard deadline measured from the oldest open event. It
+	// seals any non-empty group once elapsed, regardless of event duration.
+	MaxWindow time.Duration
+	// MinActiveSec is retained for source compatibility and no longer gates
+	// the MaxWindow deadline.
 	MinActiveSec int64
 	CrossSource  bool
 }
@@ -626,12 +630,13 @@ type GrantLineage struct {
 }
 
 // SealWithPolicy seals open unexpired events according to policy. When
-// CrossSource is false it delegates to Seal. When CrossSource is true it
-// aggregates open authorized events across sources on the same device and
-// seals either when BatchSize is reached or when MaxWindow has elapsed with
-// meaningful activity (>= MinActiveSec or >= 2 episodes).
+// CrossSource is true it aggregates open authorized events across sources on
+// the same device. When false, each device/source/grant group is sealed
+// independently. Either mode seals when BatchSize is reached or when
+// MaxWindow has elapsed since the oldest open event in the candidate group.
+// MaxWindow is a hard deadline for any non-empty group, even one short event.
 func (s *Store) SealWithPolicy(ctx context.Context, scopeID string, policy SealPolicy, now time.Time) (BehaviorBatch, error) {
-	if !policy.CrossSource {
+	if !policy.CrossSource && policy.MaxWindow <= 0 {
 		return s.Seal(ctx, scopeID, policy.BatchSize, now)
 	}
 	scopeID = strings.TrimSpace(scopeID)
@@ -663,13 +668,17 @@ func (s *Store) SealWithPolicy(ctx context.Context, scopeID string, policy SealP
 		source   string
 		gen      uint64
 		started  time.Time
-		durSec   int64
 		observed time.Time
+	}
+	type groupKey struct {
+		device string
+		source string
+		gen    uint64
 	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT e.event_id, e.device_id, e.source, e.grant_generation,
 			COALESCE(NULLIF(e.started_at, ''), e.observed_at),
-			e.duration_sec, e.observed_at
+			e.observed_at
 		FROM behavior_events AS e
 		JOIN behavior_grants AS g
 		  ON g.scope_id = e.scope_id
@@ -684,12 +693,12 @@ func (s *Store) SealWithPolicy(ctx context.Context, scopeID string, policy SealP
 	if err != nil {
 		return BehaviorBatch{}, err
 	}
-	byDevice := make(map[string][]openRow)
-	var deviceOrder []string
+	byGroup := make(map[groupKey][]openRow)
+	var groupOrder []groupKey
 	for rows.Next() {
 		var r openRow
 		var startedRaw, obsRaw string
-		if err := rows.Scan(&r.id, &r.device, &r.source, &r.gen, &startedRaw, &r.durSec, &obsRaw); err != nil {
+		if err := rows.Scan(&r.id, &r.device, &r.source, &r.gen, &startedRaw, &obsRaw); err != nil {
 			_ = rows.Close()
 			return BehaviorBatch{}, err
 		}
@@ -702,10 +711,14 @@ func (s *Store) SealWithPolicy(ctx context.Context, scopeID string, policy SealP
 		if r.started.IsZero() {
 			r.started = r.observed
 		}
-		if _, ok := byDevice[r.device]; !ok {
-			deviceOrder = append(deviceOrder, r.device)
+		key := groupKey{device: r.device}
+		if !policy.CrossSource {
+			key = groupKey{device: r.device, source: r.source, gen: r.gen}
 		}
-		byDevice[r.device] = append(byDevice[r.device], r)
+		if _, ok := byGroup[key]; !ok {
+			groupOrder = append(groupOrder, key)
+		}
+		byGroup[key] = append(byGroup[key], r)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -716,24 +729,20 @@ func (s *Store) SealWithPolicy(ctx context.Context, scopeID string, policy SealP
 	var chosenDevice string
 	var chosenRows []openRow
 	maxPending := 0
-	for _, dev := range deviceOrder {
-		list := byDevice[dev]
+	for _, key := range groupOrder {
+		list := byGroup[key]
 		if len(list) > maxPending {
 			maxPending = len(list)
 		}
 		if len(list) >= policy.BatchSize {
-			chosenDevice = dev
+			chosenDevice = key.device
 			chosenRows = list[:policy.BatchSize]
 			break
 		}
 		if policy.MaxWindow > 0 && len(list) > 0 {
 			earliest := list[0].started
-			var totalDur int64
-			for _, item := range list {
-				totalDur += item.durSec
-			}
-			if !earliest.IsZero() && now.Sub(earliest) >= policy.MaxWindow && (totalDur >= policy.MinActiveSec || len(list) >= 2) {
-				chosenDevice = dev
+			if !earliest.IsZero() && !now.Before(earliest.Add(policy.MaxWindow)) {
+				chosenDevice = key.device
 				chosenRows = list
 				break
 			}
@@ -1096,6 +1105,39 @@ func (s *Store) OpenCount(ctx context.Context, scopeID string, now time.Time) (i
 		WHERE scope_id = ? AND batch_id IS NULL AND expires_at > ?`,
 		scopeID, utc(now)).Scan(&n)
 	return n, err
+}
+
+// OpenEventStats is the unsealed queue visibility used by health/status
+// endpoints. OldestAge is the age of the oldest unexpired open event.
+type OpenEventStats struct {
+	Count     int           `json:"count"`
+	OldestAge time.Duration `json:"-"`
+}
+
+// OpenStats reports how many unexpired events are waiting to be sealed and how
+// old the oldest one is. A growing age beyond the configured batch window means
+// sealing is stuck or the backlog is not eligible for any batch.
+func (s *Store) OpenStats(ctx context.Context, scopeID string, now time.Time) (OpenEventStats, error) {
+	var stats OpenEventStats
+	var earliest sql.NullString
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*), MIN(COALESCE(NULLIF(started_at, ''), observed_at))
+		FROM behavior_events
+		WHERE scope_id = ? AND batch_id IS NULL AND expires_at > ?`,
+		scopeID, utc(now)).Scan(&stats.Count, &earliest); err != nil {
+		return OpenEventStats{}, err
+	}
+	if stats.Count == 0 || !earliest.Valid || strings.TrimSpace(earliest.String) == "" {
+		return stats, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, earliest.String)
+	if err != nil {
+		return stats, nil
+	}
+	if age := now.Sub(t); age > 0 {
+		stats.OldestAge = age
+	}
+	return stats, nil
 }
 
 // BatchBySeq reads one sealed batch. The second result is false when absent.
