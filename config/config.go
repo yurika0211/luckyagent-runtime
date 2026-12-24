@@ -577,8 +577,11 @@ type BehaviorConfig struct {
 	DailyTokenLimit          *int   `json:"daily_token_limit,omitempty"`
 	BackgroundMaxConcurrency *int   `json:"background_max_concurrency,omitempty"`
 	ForegroundReserve        *int   `json:"foreground_reserve,omitempty"`
-	ScopeID                  string `json:"scope_id,omitempty"`
-	UploadEnabled            bool   `json:"upload_enabled,omitempty"`
+	// MaxBatchWindowSeconds is the hard deadline for sealing a partial batch.
+	// When omitted, behavior.DefaultMaxBatchWindow (15 minutes) is used.
+	MaxBatchWindowSeconds *int64 `json:"max_batch_window_seconds,omitempty"`
+	ScopeID               string `json:"scope_id,omitempty"`
+	UploadEnabled         bool   `json:"upload_enabled,omitempty"`
 	// MaxOutputTokens is the reply cap reserved with the prompt estimate.
 	// Empty refuses a model call. It is not filled from the chat max_tokens.
 	MaxOutputTokens *int   `json:"max_output_tokens,omitempty"`
@@ -710,6 +713,9 @@ func ValidateProactiveEnablement(proactive ProactiveConfig, behavior BehaviorCon
 	if behavior.ForegroundReserve != nil && *behavior.ForegroundReserve <= 0 {
 		missing = append(missing, "behavior.foreground_reserve")
 	}
+	if behavior.MaxBatchWindowSeconds != nil && *behavior.MaxBatchWindowSeconds <= 0 {
+		missing = append(missing, "behavior.max_batch_window_seconds")
+	}
 	if len(missing) > 0 {
 		return fmt.Errorf("behavior.enabled requires positive %s", strings.Join(missing, ", "))
 	}
@@ -763,6 +769,8 @@ type MsgGatewayQQOfficial struct {
 	HeartbeatSec  int      `json:"heartbeat_sec,omitempty"`
 	ReconnectWait int      `json:"reconnect_wait_seconds,omitempty"`
 	Intents       []string `json:"intents,omitempty"`
+	// FinalAnswerOnly 为 true 时只发送最终答复，不推送思考/工具进度播报
+	FinalAnswerOnly bool `json:"final_answer_only,omitempty"`
 }
 
 // MsgGatewayNapCat NapCat / OneBot v11 反向 WebSocket 配置
@@ -2166,6 +2174,7 @@ func cloneConfig(in *Config) *Config {
 	cp.Behavior.DailyTokenLimit = cloneIntPtr(in.Behavior.DailyTokenLimit)
 	cp.Behavior.BackgroundMaxConcurrency = cloneIntPtr(in.Behavior.BackgroundMaxConcurrency)
 	cp.Behavior.ForegroundReserve = cloneIntPtr(in.Behavior.ForegroundReserve)
+	cp.Behavior.MaxBatchWindowSeconds = cloneInt64Ptr(in.Behavior.MaxBatchWindowSeconds)
 	cp.Behavior.MaxOutputTokens = cloneIntPtr(in.Behavior.MaxOutputTokens)
 	cp.Proactive.DryRun = cloneBoolPtr(in.Proactive.DryRun)
 	cp.Proactive.KernelLearning = cloneBoolPtr(in.Proactive.KernelLearning)
@@ -2855,6 +2864,12 @@ func (m *Manager) Set(key, value string) error {
 			return fmt.Errorf("behavior.foreground_reserve: %w", err)
 		}
 		m.config.Behavior.ForegroundReserve = n
+	case "behavior.max_batch_window_seconds":
+		n, err := parseOptionalPositiveInt64(value)
+		if err != nil {
+			return fmt.Errorf("behavior.max_batch_window_seconds: %w", err)
+		}
+		m.config.Behavior.MaxBatchWindowSeconds = n
 	case "behavior.scope_id":
 		m.config.Behavior.ScopeID = strings.TrimSpace(value)
 	case "behavior.upload_enabled":
@@ -3011,6 +3026,8 @@ func (m *Manager) Set(key, value string) error {
 		m.config.MsgGateway.QQOfficial.Proxy = value
 	case "msg_gateway.qqofficial.sandbox":
 		m.config.MsgGateway.QQOfficial.Sandbox = parseBool(value)
+	case "msg_gateway.qqofficial.final_answer_only":
+		m.config.MsgGateway.QQOfficial.FinalAnswerOnly = parseBool(value)
 	case "msg_gateway.qqofficial.api_base_url":
 		m.config.MsgGateway.QQOfficial.APIBaseURL = value
 	case "msg_gateway.qqofficial.gateway_url":

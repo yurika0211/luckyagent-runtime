@@ -111,6 +111,7 @@ func NewController(store *Store, settings Settings, model Model, source ContextS
 	if model == nil {
 		return nil, fmt.Errorf("behavior: controller model is required")
 	}
+	settings = settings.withDefaults()
 	if err := settings.Validate(); err != nil {
 		return nil, err
 	}
@@ -330,16 +331,14 @@ func (c *Controller) RunOnce(ctx context.Context) error {
 	}
 	now := c.now()
 	n := *c.settings.BatchSize
+	window := DefaultMaxBatchWindow
+	if c.settings.MaxBatchWindow != nil && *c.settings.MaxBatchWindow > 0 {
+		window = *c.settings.MaxBatchWindow
+	}
 	policy := SealPolicy{
 		BatchSize:   n,
+		MaxWindow:   window,
 		CrossSource: true,
-	}
-	if c.settings.MaxBatchWindow != nil && *c.settings.MaxBatchWindow > 0 {
-		policy.MaxWindow = *c.settings.MaxBatchWindow
-		policy.MinActiveSec = 30
-		if c.settings.MinActiveSec != nil && *c.settings.MinActiveSec >= 0 {
-			policy.MinActiveSec = *c.settings.MinActiveSec
-		}
 	}
 	if _, err := c.store.SealWithPolicy(ctx, c.scopeID, policy, now); err != nil && !isNotEnough(err) {
 		return err

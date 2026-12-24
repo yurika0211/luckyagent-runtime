@@ -27,22 +27,25 @@ const (
 
 // Spec is one allowed component.
 type Spec struct {
-	Type       string
-	Policy     string
-	Required   []string
-	ArrayProps []string
+	Type        string
+	Policy      string
+	Required    []string
+	AnyRequired []string
+	ArrayProps  []string
 }
 
 var catalog = map[string]Spec{
-	"Table":    {Type: "Table", Policy: PolicyInspect, Required: []string{"columns", "rows"}},
-	"Chart":    {Type: "Chart", Policy: PolicyInspect, Required: []string{"kind", "series"}},
-	"List":     {Type: "List", Policy: PolicyInspect, Required: []string{"items"}},
-	"Actions":  {Type: "Actions", Policy: PolicyMutate, Required: []string{"items"}},
-	"Image":    {Type: "Image", Policy: PolicyInspect, Required: []string{"src"}},
-	"Svg":      {Type: "Svg", Policy: PolicyInspect, Required: []string{"markup"}},
-	"Citation": {Type: "Citation", Policy: PolicyInspect, Required: []string{"source"}},
-	"Map":      {Type: "Map", Policy: PolicyInspect, Required: []string{"points"}},
-	"Markdown": {Type: "Markdown", Policy: PolicyInspect, Required: []string{"text"}},
+	"Table":     {Type: "Table", Policy: PolicyInspect, Required: []string{"columns", "rows"}},
+	"Chart":     {Type: "Chart", Policy: PolicyInspect, Required: []string{"kind", "series"}},
+	"List":      {Type: "List", Policy: PolicyInspect, Required: []string{"items"}},
+	"Actions":   {Type: "Actions", Policy: PolicyMutate, Required: []string{"items"}},
+	"Image":     {Type: "Image", Policy: PolicyInspect, Required: []string{"src"}},
+	"Svg":       {Type: "Svg", Policy: PolicyInspect, Required: []string{"markup"}},
+	"Citation":  {Type: "Citation", Policy: PolicyInspect, Required: []string{"source"}},
+	"Map":       {Type: "Map", Policy: PolicyInspect, Required: []string{"points"}},
+	"Markdown":  {Type: "Markdown", Policy: PolicyInspect, Required: []string{"text"}},
+	"Html":      {Type: "Html", Policy: PolicyInspect, AnyRequired: []string{"html", "markup", "source", "content"}},
+	"WebWidget": {Type: "WebWidget", Policy: PolicyInspect, AnyRequired: []string{"html", "markup", "source", "content"}},
 }
 
 // Lookup returns a catalog spec.
@@ -253,7 +256,7 @@ func FilterDelta(delta Delta) (Delta, []string, error) {
 			dropped = append(dropped, node.Type+"(no id)")
 			continue
 		}
-		if !hasRequired(node.Props, spec.Required) {
+		if !hasRequired(node.Props, spec.Required) || !hasAnyRequired(node.Props, spec.AnyRequired) {
 			dropped = append(dropped, node.Type+"/"+node.ID)
 			continue
 		}
@@ -287,6 +290,24 @@ func hasRequired(props map[string]any, required []string) bool {
 		}
 	}
 	return true
+}
+
+// hasAnyRequired accepts a node when at least one alternative prop is a
+// non-blank string. Html and WebWidget use it for their interchangeable body
+// fields (html, markup, source, content).
+func hasAnyRequired(props map[string]any, alternatives []string) bool {
+	if len(alternatives) == 0 {
+		return true
+	}
+	if props == nil {
+		return false
+	}
+	for _, key := range alternatives {
+		if text, ok := props[key].(string); ok && strings.TrimSpace(text) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Action is a client intent against one widget. It is not tool execution.
