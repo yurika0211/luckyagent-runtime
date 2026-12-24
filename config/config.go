@@ -769,6 +769,8 @@ type MsgGatewayQQOfficial struct {
 	HeartbeatSec  int      `json:"heartbeat_sec,omitempty"`
 	ReconnectWait int      `json:"reconnect_wait_seconds,omitempty"`
 	Intents       []string `json:"intents,omitempty"`
+	// FinalAnswerOnly 为 true 时只发送最终答复，不推送思考/工具进度播报
+	FinalAnswerOnly bool `json:"final_answer_only,omitempty"`
 }
 
 // MsgGatewayNapCat NapCat / OneBot v11 反向 WebSocket 配置
@@ -3024,6 +3026,8 @@ func (m *Manager) Set(key, value string) error {
 		m.config.MsgGateway.QQOfficial.Proxy = value
 	case "msg_gateway.qqofficial.sandbox":
 		m.config.MsgGateway.QQOfficial.Sandbox = parseBool(value)
+	case "msg_gateway.qqofficial.final_answer_only":
+		m.config.MsgGateway.QQOfficial.FinalAnswerOnly = parseBool(value)
 	case "msg_gateway.qqofficial.api_base_url":
 		m.config.MsgGateway.QQOfficial.APIBaseURL = value
 	case "msg_gateway.qqofficial.gateway_url":
