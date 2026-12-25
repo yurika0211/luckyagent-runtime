@@ -28,20 +28,26 @@ var (
 )
 
 func init() {
-	global = slog.New(newTextHandler(os.Stderr, slog.LevelInfo))
+	globalRing = newRingBuffer(defaultRingCapacity)
+	global = slog.New(newMultiHandler(
+		newTextHandler(os.Stderr, slog.LevelInfo),
+		newRingHandler(globalRing, slog.LevelInfo),
+	))
 }
 
 type Config struct {
-	Level  string `yaml:"level,omitempty"`
-	Format string `yaml:"format,omitempty"`
-	Output string `yaml:"output,omitempty"`
+	Level        string `yaml:"level,omitempty"`
+	Format       string `yaml:"format,omitempty"`
+	Output       string `yaml:"output,omitempty"`
+	RingCapacity int    `yaml:"ring_capacity,omitempty"`
 }
 
 func DefaultConfig() Config {
 	return Config{
-		Level:  "info",
-		Format: "text",
-		Output: "stderr",
+		Level:        "info",
+		Format:       "text",
+		Output:       "stderr",
+		RingCapacity: defaultRingCapacity,
 	}
 }
 
@@ -79,7 +85,14 @@ func InitLogger(cfg Config) {
 		handler = newTextHandler(writer, level)
 	}
 
-	global = slog.New(handler)
+	ringCap := cfg.RingCapacity
+	if ringCap <= 0 {
+		ringCap = defaultRingCapacity
+	}
+	ring := newRingBuffer(ringCap)
+	globalRing = ring
+
+	global = slog.New(newMultiHandler(handler, newRingHandler(ring, level)))
 	slog.SetDefault(global)
 }
 
@@ -167,7 +180,7 @@ type prettyTextHandler struct {
 var prettyTextFallbackMu sync.Mutex
 
 func (h *prettyTextHandler) Enabled(_ context.Context, level slog.Level) bool {
-	if h.opts == nil || h.opts.Level.Level() == 0 {
+	if h.opts == nil || h.opts.Level == nil {
 		return true
 	}
 	return level >= h.opts.Level.Level()
