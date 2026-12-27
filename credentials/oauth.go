@@ -45,6 +45,9 @@ func (g *OAuthGrant) refresh(ctx context.Context, transport http.RoundTripper) e
 		return ErrReauthorize
 	}
 	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {g.Refresh}, "client_id": {g.ClientID}, "scope": {g.Scope}}
+	return g.exchange(ctx, transport, form)
+}
+func (g *OAuthGrant) exchange(ctx context.Context, transport http.RoundTripper, form url.Values) error {
 	req, err := http.NewRequestWithContext(ctx, "POST", g.Endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return ErrReauthorize
@@ -107,6 +110,9 @@ func (s *Store) loadManaged(ctx context.Context, tx *sql.Tx, id string) (e envel
 
 // RevokeHTTP blocks future local use. Remote revocation is provider-owned.
 func (s *Store) RevokeHTTP(ctx context.Context, id string) error {
+	return s.revoke(ctx, id, nil)
+}
+func (s *Store) revoke(ctx context.Context, id string, remote http.RoundTripper) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -120,7 +126,10 @@ func (s *Store) RevokeHTTP(ctx context.Context, id string) error {
 	if err = s.save(ctx, tx, id, e, "revoked"); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil || remote == nil {
+		return err
+	}
+	return s.revokeRemote(ctx, id, e.OAuth, remote)
 }
 
 func (s *Store) WithHTTP(ctx context.Context, id string, req *http.Request, client *http.Client, auth, scope string, use func([]byte) error) error {

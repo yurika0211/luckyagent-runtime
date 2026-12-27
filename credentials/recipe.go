@@ -52,15 +52,16 @@ type Recipe struct {
 	Scope   string `json:"scope"`
 }
 type OAuthGrant struct {
-	Provider  string    `json:"provider"`
-	Issuer    string    `json:"issuer"`
-	Endpoint  string    `json:"token_endpoint"`
-	ClientID  string    `json:"client_id"`
-	Scope     string    `json:"scope"`
-	TokenType string    `json:"token_type"`
-	Access    string    `json:"access_token"`
-	Refresh   string    `json:"refresh_token"`
-	Expires   time.Time `json:"expires_at"`
+	Revocation string    `json:"revocation_endpoint,omitempty"`
+	Provider   string    `json:"provider"`
+	Issuer     string    `json:"issuer"`
+	Endpoint   string    `json:"token_endpoint"`
+	ClientID   string    `json:"client_id"`
+	Scope      string    `json:"scope"`
+	TokenType  string    `json:"token_type"`
+	Access     string    `json:"access_token"`
+	Refresh    string    `json:"refresh_token"`
+	Expires    time.Time `json:"expires_at"`
 }
 type envelope struct {
 	Recipe   Recipe      `json:"recipe"`
@@ -80,7 +81,7 @@ func validToken(t string) bool {
 }
 func (e envelope) valid(id string) bool {
 	r := e.Recipe
-	if !label.MatchString(r.Alias) || !label.MatchString(r.Service) || !label.MatchString(r.Purpose) || !label.MatchString(r.Scope) || !domain.MatchString(r.Host) || !pathLabel.MatchString(r.Path) || (r.Method != "GET" && r.Method != "HEAD") || (r.Auth != "bearer" && r.Auth != "api_key") {
+	if !r.valid() {
 		return false
 	}
 	public, _ := json.Marshal(r)
@@ -89,8 +90,20 @@ func (e envelope) valid(id string) bool {
 		return validToken(e.Value) && !leaks(e.Value)
 	}
 	g := e.OAuth
-	u, err := url.Parse(g.Endpoint)
-	return err == nil && u.Scheme == "https" && u.User == nil && domain.MatchString(u.Host) && pathLabel.MatchString(u.Path) && g.Issuer == "https://"+u.Host && g.Endpoint == g.Issuer+u.Path && label.MatchString(g.Provider) && validToken(g.ClientID) && strings.TrimSpace(g.Scope) != "" && g.TokenType == "Bearer" && r.Auth == "bearer" && e.Value == "" && validToken(g.Access) && !leaks(g.Access) && (g.Refresh == "" || validToken(g.Refresh) && !leaks(g.Refresh)) && !g.Expires.IsZero()
+	return g.validProvider() && g.TokenType == "Bearer" && r.Auth == "bearer" && e.Value == "" && validToken(g.Access) && !leaks(g.Access) && (g.Refresh == "" || validToken(g.Refresh) && !leaks(g.Refresh)) && !g.Expires.IsZero()
+}
+func (r Recipe) valid() bool {
+	if !label.MatchString(r.Alias) || !label.MatchString(r.Service) || !label.MatchString(r.Purpose) || !label.MatchString(r.Scope) || !domain.MatchString(r.Host) || !pathLabel.MatchString(r.Path) || (r.Method != "GET" && r.Method != "HEAD") || (r.Auth != "bearer" && r.Auth != "api_key") {
+		return false
+	}
+	return true
+}
+func (g OAuthGrant) trusted(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	return err == nil && u.Scheme == "https" && u.User == nil && domain.MatchString(u.Host) && pathLabel.MatchString(u.Path) && g.Issuer == "https://"+u.Host && endpoint == g.Issuer+u.Path
+}
+func (g OAuthGrant) validProvider() bool {
+	return g.trusted(g.Endpoint) && (g.Revocation == "" || g.trusted(g.Revocation) && g.Revocation != g.Endpoint) && label.MatchString(g.Provider) && validToken(g.ClientID) && strings.TrimSpace(g.Scope) != ""
 }
 
 // ImportHTTP takes a user-supplied hidden JSON document, never model arguments.
@@ -148,7 +161,18 @@ func (s *Store) FindRecipe(ctx context.Context, session, q, scope string) (strin
 	if err != nil || strings.TrimSpace(session) == "" || !label.MatchString(q) {
 		return "", ErrRestricted
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.profile,`+effectiveState+` FROM credential_recipes r JOIN credentials c USING(id) WHERE c.scope=? AND c.aad_version=2 AND (r.service=? OR r.purpose=?) ORDER BY r.id LIMIT 3`, scope, q, q)
+	// Exact hits take priority. Recheck the scope, status and generation
+	// after any asynchronous vector work before returning a template.
+	id, stamp, err := s.semanticRecipe(ctx, q, scope)
+	if err != nil {
+		return "", err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.profile,`+effectiveState+` FROM credential_recipes r JOIN credentials c USING(id)
+ WHERE c.scope=? AND c.aad_version=2 AND (r.service=? OR r.purpose=? OR
+ (r.id=? AND c.updated_at=? AND r.state='active' AND NOT EXISTS(
+ SELECT 1 FROM credential_recipes rr JOIN credentials cc USING(id)
+ WHERE cc.scope=? AND (rr.service=? OR rr.purpose=?))))
+ ORDER BY r.id LIMIT 3`, scope, q, q, id, stamp, scope, q, q)
 	if err != nil {
 		return "", err
 	}
@@ -160,7 +184,7 @@ func (s *Store) FindRecipe(ctx context.Context, session, q, scope string) (strin
 			return "", err
 		}
 		var r Recipe
-		if json.Unmarshal([]byte(p), &r) != nil {
+		if json.Unmarshal([]byte(p), &r) != nil || !r.valid() || r.Scope != scope {
 			return "", ErrProfile
 		}
 		field := "Authorization: Bearer"
