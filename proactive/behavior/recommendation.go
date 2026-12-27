@@ -2,6 +2,7 @@ package behavior
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -208,33 +209,7 @@ func (s *Store) EvaluateRecommendation(
 		return rec, nil
 	}
 
-	// Read current head snapshot and grant status.
-	var headSeq uint64
-	var headValidUntil time.Time
-	var snapSource, snapDevice string
-	var snapGen uint64
-	headErr := tx.QueryRowContext(ctx, `
-		SELECT h.seq, s.valid_until, s.source, s.device_id, s.grant_generation
-		FROM intent_snapshot_head AS h
-		JOIN intent_snapshots AS s ON s.snapshot_id = h.snapshot_id
-		WHERE h.scope_id = ?`, scopeID).Scan(&headSeq, scanTime(&headValidUntil), &snapSource, &snapDevice, &snapGen)
-
-	// Gate 2: Intent matches current valid head snapshot and grant is active.
-	intentMatches := headErr == nil && headSeq > 0 && headValidUntil.After(now) && !rec.NeedsRevalidation
-	if intentMatches && rec.EvaluatedIntentSeq > 0 && rec.EvaluatedIntentSeq != headSeq {
-		intentMatches = false
-	}
-	if intentMatches && rec.GrantSource != "" {
-		var liveGen uint64
-		var auth, paused int
-		gErr := tx.QueryRowContext(ctx, `
-			SELECT generation, authorized, paused FROM behavior_grants
-			WHERE scope_id = ? AND source = ? AND device_id = ?`,
-			scopeID, rec.GrantSource, deviceKey(rec.GrantDeviceID)).Scan(&liveGen, &auth, &paused)
-		if gErr != nil || auth != 1 || paused != 0 || (rec.GrantGeneration > 0 && liveGen != rec.GrantGeneration) {
-			intentMatches = false
-		}
-	}
+	headSeq, intentMatches, headErr := currentRecommendationIntent(ctx, tx, rec, now)
 
 	// Fast-path: if already evaluated for this exact (headSeq, activityState, policyVersion)
 	// and state matches whether intent+activity still hold, do NOT re-invoke worthFn.
@@ -324,4 +299,39 @@ func (s *Store) EvaluateRecommendation(
 	rec.EvaluationCount++
 	rec.UpdatedAt = utc(now)
 	return rec, nil
+}
+
+// A claim may happen long after evaluation. Check validity and source grants
+// in the same transaction that will reserve attention on the claiming device.
+func currentRecommendationIntent(ctx context.Context, tx *sql.Tx, rec Recommendation, now time.Time) (uint64, bool, error) {
+	scopeID := rec.ScopeID
+	// Read current head snapshot and grant status.
+	var headSeq uint64
+	var headValidUntil time.Time
+	var snapSource, snapDevice string
+	var snapGen uint64
+	headErr := tx.QueryRowContext(ctx, `
+		SELECT h.seq, s.valid_until, s.source, s.device_id, s.grant_generation
+		FROM intent_snapshot_head AS h
+		JOIN intent_snapshots AS s ON s.snapshot_id = h.snapshot_id
+		WHERE h.scope_id = ?`, scopeID).Scan(&headSeq, scanTime(&headValidUntil), &snapSource, &snapDevice, &snapGen)
+
+	// Gate 2: Intent matches current valid head snapshot and grant is active.
+	intentMatches := headErr == nil && headSeq > 0 && headValidUntil.After(now) && !rec.NeedsRevalidation
+	if intentMatches && rec.EvaluatedIntentSeq > 0 && rec.EvaluatedIntentSeq != headSeq {
+		intentMatches = false
+	}
+	if intentMatches && rec.GrantSource != "" {
+		var liveGen uint64
+		var auth, paused int
+		gErr := tx.QueryRowContext(ctx, `
+			SELECT generation, authorized, paused FROM behavior_grants
+			WHERE scope_id = ? AND source = ? AND device_id = ?`,
+			scopeID, rec.GrantSource, deviceKey(rec.GrantDeviceID)).Scan(&liveGen, &auth, &paused)
+		if gErr != nil || auth != 1 || paused != 0 || (rec.GrantGeneration > 0 && liveGen != rec.GrantGeneration) {
+			intentMatches = false
+		}
+	}
+
+	return headSeq, intentMatches, headErr
 }
