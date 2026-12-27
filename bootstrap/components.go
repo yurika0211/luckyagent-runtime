@@ -337,6 +337,9 @@ func (r *Components) Close() error {
 		} else if r.RAG.Persist != nil && r.RAG.Manager != nil {
 			keep(r.RAG.Persist.Save(r.RAG.Manager))
 		}
+		if r.Sessions != nil {
+			keep(r.Sessions.Close())
+		}
 	})
 	return r.closeError
 }
