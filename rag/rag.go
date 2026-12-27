@@ -82,7 +82,7 @@ func (m *RAGManager) ReconfigureEmbedder(next embedderpkg.Embedder) error {
 	}
 	m.embedder = next
 	m.indexer.embedder = next
-	m.retriever.embedder = next
+	m.retriever.replaceEmbedder(next)
 	if store, ok := m.store.(*SQLiteStore); ok {
 		fingerprint := fmt.Sprintf("%s|%s|%d", next.Name(), next.Model(), nextDim)
 		if err := store.SetEmbeddingFingerprint(fingerprint); err != nil {
