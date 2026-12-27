@@ -734,23 +734,29 @@ func TestRetrieverSearch(t *testing.T) {
 	}
 }
 
+type fixedQueryEmbedder struct{ contextCheckingEmbedder }
+
+func (*fixedQueryEmbedder) Embed(context.Context, string) ([]float64, error) {
+	return []float64{1, 0}, nil
+}
+
 func TestRetrieverMinScore(t *testing.T) {
-	e := newMockEmbedder(64)
-	store := NewVectorStore(64)
+	e := &fixedQueryEmbedder{contextCheckingEmbedder{dim: 2}}
+	store := NewVectorStore(2)
 	idx := NewIndexer(store, e)
-
-	idx.IndexText("doc1.md", "Doc1", "Content about algorithms and data structures.")
-
-	config := RetrieverConfig{
-		TopK:     5,
-		MinScore: 0.99, // very high threshold
+	for name, vec := range map[string][]float64{"above": {1, 0}, "equal": {3, 4}, "below": {0, 1}} {
+		if err := store.Upsert(name, vec, map[string]string{"source": name}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	retriever := NewRetriever(store, idx, e, config)
-
-	results, _ := retriever.Search(context.Background(), "completely unrelated topic xyz")
-	// With very high min score, likely no results
-	// (This tests the filtering logic, not the score values)
-	_ = results
+	r := NewRetriever(store, idx, e, RetrieverConfig{TopK: 5, MinScore: .6})
+	results, err := r.Search(context.Background(), "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 2 || results[0].ChunkID != "above" || results[1].ChunkID != "equal" {
+		t.Fatalf("minimum score must include the boundary and exclude lower scores: %+v", results)
+	}
 }
 
 func TestRetrieverMMR(t *testing.T) {
