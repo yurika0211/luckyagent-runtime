@@ -18,12 +18,13 @@ import (
 )
 
 type fakePipeHelper struct {
-	stdinW  *io.PipeWriter
-	stdinR  *io.PipeReader
-	stdoutW *io.PipeWriter
-	stdoutR *io.PipeReader
-	waitCh  chan error
-	once    sync.Once
+	stdinW    *io.PipeWriter
+	stdinR    *io.PipeReader
+	stdoutW   *io.PipeWriter
+	stdoutR   *io.PipeReader
+	waitCalls atomic.Int32
+	waitCh    chan error
+	once      sync.Once
 }
 
 func newFakePipeHelper() *fakePipeHelper {
@@ -40,7 +41,7 @@ func newFakePipeHelper() *fakePipeHelper {
 
 func (f *fakePipeHelper) Stdin() io.WriteCloser { return f.stdinW }
 func (f *fakePipeHelper) Stdout() io.ReadCloser { return f.stdoutR }
-func (f *fakePipeHelper) Wait() error           { return <-f.waitCh }
+func (f *fakePipeHelper) Wait() error           { f.waitCalls.Add(1); return <-f.waitCh }
 func (f *fakePipeHelper) Kill() error {
 	f.finish(nil)
 	return nil
@@ -467,5 +468,65 @@ func TestLocalFocusCapturerSensitiveWindowsAppsAndIngressStatus(t *testing.T) {
 		// Ensure non-empty session in WSL environment or non-Windows host build.
 		_ = os.Getenv("WSL_INTEROP")
 		_ = strings.TrimSpace(selected.(*WindowsHostFocusProvider).Status().Provider)
+	}
+}
+
+func TestRevokeInterruptsPendingNotificationAndReapsOnce(t *testing.T) {
+	p := NewWindowsHostFocusProvider(t.TempDir())
+	p.findExe = func(string) (string, error) { return "fake-helper", nil }
+	h := newFakePipeHelper()
+	sent := make(chan struct{})
+	p.startProc = func(context.Context, string) (helperProcess, error) {
+		go func() {
+			defer h.finish(nil)
+			sc := bufio.NewScanner(h.stdinR)
+			for sc.Scan() {
+				var cmd winhost.Command
+				if err := json.Unmarshal(sc.Bytes(), &cmd); err != nil {
+					return
+				}
+				switch cmd.Op {
+				case winhost.OpNotify:
+					close(sent)
+				case winhost.OpShutdown:
+					return
+				}
+			}
+		}()
+		return h, nil
+	}
+	if err := p.ConfigureCapture(context.Background(), true, false, false); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { _, err := p.Notify(context.Background(), "test", "notice", "test"); result <- err }()
+	select {
+	case <-sent:
+	case <-time.After(time.Second):
+		t.Fatal("notification not sent")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- p.ConfigureCapture(context.Background(), false, false, false) }()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown hung")
+	}
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("missing ACK treated as delivered")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("notification still waiting after revoke")
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if calls := h.waitCalls.Load(); calls != 1 {
+		t.Fatalf("helper waited %d times", calls)
 	}
 }
