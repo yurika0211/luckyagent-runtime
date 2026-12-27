@@ -201,6 +201,7 @@ func (p *Persistence) Load(m *RAGManager) (int, error) {
 	for k, v := range pd.Stats.Sources {
 		indexer.stats.Sources[k] = v
 	}
+	indexer.revision = nextIndexRevision.Add(1)
 	indexer.mu.Unlock()
 
 	return len(pd.Documents), nil
