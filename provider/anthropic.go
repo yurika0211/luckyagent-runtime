@@ -129,7 +129,7 @@ func (p *AnthropicProvider) ChatWithOptions(ctx context.Context, messages []Mess
 	req.Header.Set("x-api-key", p.cfg.LlmProvider.APIKey)
 	req.Header.Set("anthropic-version", "2023-06-01")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := observedRequest(http.DefaultClient, req)
 	if err != nil {
 		return nil, fmt.Errorf("anthropic: send request: %w", err)
 	}
@@ -141,6 +141,9 @@ func (p *AnthropicProvider) ChatWithOptions(ctx context.Context, messages []Mess
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		if observingBackground(ctx) {
+			return nil, fmt.Errorf("API error %d", resp.StatusCode)
+		}
 		return nil, fmt.Errorf("anthropic: API error %d: %s", resp.StatusCode, string(respBody))
 	}
 

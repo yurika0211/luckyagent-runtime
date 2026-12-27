@@ -318,12 +318,17 @@ func callOpenAIResponses(ctx context.Context, cfg Config, messages []Message, op
 	capture.writeResponseMeta(resp.StatusCode, resp.Header)
 	capture.writeResponseBody(respBody)
 	if resp.StatusCode != 200 {
-		log.Printf("[provider] responses non-200: model=%s url=%s status=%d body=%s", cfg.LlmProvider.Model, strings.TrimRight(cfg.LlmProvider.BaseURL, "/")+"/responses", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		if !observingBackground(ctx) {
+			log.Printf("[provider] responses non-200: model=%s url=%s status=%d body=%s", cfg.LlmProvider.Model, strings.TrimRight(cfg.LlmProvider.BaseURL, "/")+"/responses", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		}
 		if isThinkingDisabledRejected(resp.StatusCode, respBody) {
 			if retryOpts, ok := thinkingDisabledRetryOptions(cfg, opts); ok {
 				log.Printf("[provider] endpoint rejected disabling thinking; retrying responses once with reasoning_effort=%s model=%s", retryOpts.ReasoningEffort, cfg.LlmProvider.Model)
 				return callOpenAIResponses(ctx, cfg, normalizedMessages, retryOpts)
 			}
+		}
+		if observingBackground(ctx) && (resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 429) {
+			return nil, &responsesHTTPError{status: resp.StatusCode}
 		}
 		return nil, &responsesHTTPError{status: resp.StatusCode, body: respBody}
 	}
