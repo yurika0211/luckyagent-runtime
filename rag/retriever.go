@@ -87,6 +87,10 @@ func (r *Retriever) Search(ctx context.Context, query string) ([]RetrievalResult
 // SearchWithConfig queries the knowledge base with per-call retrieval settings.
 // It does not mutate the retriever's shared configuration.
 func (r *Retriever) SearchWithConfig(ctx context.Context, query string, config RetrieverConfig) (out []RetrievalResult, err error) {
+	// Legacy callers also search a restored index with a nil context.
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	config = normalizeRetrieverConfig(config)
 	observation := queryObservation{started: time.Now(), reason: "canceled"}
 	defer func() { r.recordQuery(observation, len(out), err) }()
