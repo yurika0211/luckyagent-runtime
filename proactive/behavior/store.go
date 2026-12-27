@@ -309,6 +309,14 @@ func (s *Store) init() error {
 			enabled INTEGER NOT NULL,
 			updated_at TEXT NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS behavior_publish_gate (
+			scope_id TEXT PRIMARY KEY,
+			owner TEXT NOT NULL DEFAULT '',
+			lease_ns INTEGER NOT NULL DEFAULT 0,
+			reason TEXT NOT NULL DEFAULT '',
+			failures INTEGER NOT NULL DEFAULT 0,
+			retry_ns INTEGER NOT NULL DEFAULT 0
+		);
 		CREATE TABLE IF NOT EXISTS behavior_budget (
 			scope_id TEXT NOT NULL,
 			day TEXT NOT NULL,

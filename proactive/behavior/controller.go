@@ -42,12 +42,16 @@ type Controller struct {
 	scopeID  string
 	now      func() time.Time
 
-	mu      sync.Mutex
-	mode    proactive.Mode
-	cancel  context.CancelFunc
-	done    chan struct{}
-	running bool
-	lastErr error
+	publishMu   sync.Mutex
+	stats       PublishStats
+	lastSummary time.Time
+	suppressed  uint64
+	mu          sync.Mutex
+	mode        proactive.Mode
+	cancel      context.CancelFunc
+	done        chan struct{}
+	running     bool
+	lastErr     error
 	// lastOutcome is the latest consume result. It is not the consumed flag.
 	lastOutcome string
 
@@ -63,12 +67,13 @@ type Controller struct {
 }
 
 func (c *Controller) note(err error) {
-	if err != nil {
-		slog.Warn("behavior controller publish error", "scope_id", c.scopeID, "error", err.Error())
-	}
 	c.mu.Lock()
+	changed := c.lastErr == nil || c.lastErr.Error() != err.Error()
 	c.lastErr = err
 	c.mu.Unlock()
+	if changed {
+		slog.Warn("behavior publish blocked", "reason", "local_policy")
+	}
 }
 
 // LastError is the most recent publish error from RunOnce. Tests use it.
@@ -322,13 +327,21 @@ func (c *Controller) loop(ctx context.Context) {
 	}
 }
 
-// RunOnce seals one full batch when enough events exist, then publishes every
-// sealed batch once. An empty buffer does not call the model.
+// RunOnce seals one full batch when enough events exist, then publishes each
+// eligible batch within a bounded pass. An empty buffer does not call the model.
 func (c *Controller) RunOnce(ctx context.Context) error {
 	if !c.Mode().BehaviorActive() {
 		c.noteOutcome("legacy_controller_active")
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !c.publishMu.TryLock() {
+		c.skipPublish(c.now(), "busy")
+		return nil
+	}
+	defer c.publishMu.Unlock()
 	now := c.now()
 	n := *c.settings.BatchSize
 	window := DefaultMaxBatchWindow
@@ -342,6 +355,10 @@ func (c *Controller) RunOnce(ctx context.Context) error {
 	}
 	if _, err := c.store.SealWithPolicy(ctx, c.scopeID, policy, now); err != nil && !isNotEnough(err) {
 		return err
+	} else if err == nil {
+		c.mu.Lock()
+		c.stats.Sealed++
+		c.mu.Unlock()
 	}
 	if _, err := c.store.RecoverStaleProcessing(ctx, c.scopeID, now.Add(-2*time.Minute)); err != nil {
 		return err
@@ -350,79 +367,7 @@ func (c *Controller) RunOnce(ctx context.Context) error {
 	if err := c.consumeDecided(ctx, now); err != nil {
 		return err
 	}
-	batches, err := c.store.SealedBatches(ctx, c.scopeID)
-	if err != nil {
-		return err
-	}
-	if len(batches) == 0 {
-		return nil
-	}
-	// A decided snapshot must become a proposal even when the next model
-	// call cannot reserve tokens.
-	if err := c.consumeDecided(ctx, now); err != nil {
-		return err
-	}
-	upload, err := c.store.UploadEnabled(ctx, c.scopeID)
-	if err != nil {
-		return err
-	}
-	limit := 0
-	if c.settings.DailyTokenLimit != nil {
-		limit = *c.settings.DailyTokenLimit
-	}
-	for _, batch := range batches {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if !upload {
-			c.note(ErrUploadDisabled{})
-			return c.consumeDecided(ctx, now)
-		}
-		c.mu.Lock()
-		input, outputLimit := c.inputTokens, c.outputLimit
-		c.mu.Unlock()
-		if input < 0 {
-			input = 0
-		}
-		if outputLimit <= 0 {
-			c.note(fmt.Errorf("behavior: output token limit is required before a model call"))
-			return c.consumeDecided(ctx, now)
-		}
-		reserve := input + outputLimit
-		allowed, err := c.store.TryConsumeBudget(ctx, c.scopeID, reserve, limit, now)
-		if err != nil {
-			return err
-		}
-		if !allowed {
-			c.note(fmt.Errorf("behavior: daily token budget is exhausted"))
-			return c.consumeDecided(ctx, now)
-		}
-		grant := Grant{UploadEnabled: upload, Now: c.now}
-		published, err := c.store.Publish(ctx, grant, c.model, batch, now)
-		if err != nil {
-			_ = c.store.ReleaseBudget(ctx, c.scopeID, reserve, limit, now)
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			c.note(err)
-			continue
-		}
-		actual := -1
-		if reporter, ok := c.model.(TokenReporter); ok {
-			if used, reported := reporter.LastTokenUsage(); reported && used >= 0 {
-				actual = used
-			}
-		}
-		if err := c.store.SettleBudget(ctx, c.scopeID, reserve, actual, limit, now); err != nil {
-			return err
-		}
-		if published {
-			if err := c.consumeDecided(ctx, now); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return c.publishReady(ctx, now)
 }
 
 func (c *Controller) consumeDecided(ctx context.Context, now time.Time) error {
@@ -633,10 +578,13 @@ func isNotEnough(err error) bool {
 
 // SealedBatches lists sealed batches for the scope in seq order.
 func (s *Store) SealedBatches(ctx context.Context, scopeID string) ([]BehaviorBatch, error) {
+	return s.sealedBatches(ctx, scopeID, 0, -1)
+}
+func (s *Store) sealedBatches(ctx context.Context, scopeID string, after uint64, limit int) ([]BehaviorBatch, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT seq FROM behavior_batches
 		WHERE scope_id = ? AND state = ?
-		ORDER BY seq`, scopeID, BatchSealed)
+		AND seq > ? ORDER BY seq LIMIT ?`, scopeID, BatchSealed, after, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -707,6 +655,9 @@ func (m *ProviderModel) Recognize(ctx context.Context, batch BehaviorBatch) (Int
 	resp, err := m.Provider.Chat(ctx, []provider.Message{{Role: "user", Content: prompt}})
 	if err != nil {
 		return IntentSnapshot{}, err
+	}
+	if resp == nil {
+		return IntentSnapshot{}, errors.New("behavior: empty provider response")
 	}
 	m.LastRaw = resp.Content
 	m.UsageSeen = false

@@ -470,7 +470,9 @@ func doOpenAIRequest(ctx context.Context, cfg Config, body []byte) (*http.Respon
 func doOpenAIRequestTo(ctx context.Context, cfg Config, body []byte, endpoint string) (*http.Response, error) {
 	settings := resolveOpenAIRetrySettings(cfg)
 	url := strings.TrimRight(cfg.LlmProvider.BaseURL, "/") + endpoint
-	log.Printf("[provider] openai request: model=%s url=%s stream_retry_attempts=%d", cfg.LlmProvider.Model, url, settings.MaxAttempts)
+	if !observingBackground(ctx) {
+		log.Printf("[provider] openai request: model=%s url=%s stream_retry_attempts=%d", cfg.LlmProvider.Model, url, settings.MaxAttempts)
+	}
 
 	var lastErr error
 	for attempt := 1; attempt <= settings.MaxAttempts; attempt++ {
@@ -488,14 +490,18 @@ func doOpenAIRequestTo(ctx context.Context, cfg Config, body []byte, endpoint st
 			}
 		}
 
-		resp, err := openAIHTTPClient.Do(req)
+		resp, err := observedRequest(openAIHTTPClient, req)
 		if err == nil {
-			log.Printf("[provider] openai response: model=%s url=%s status=%d", cfg.LlmProvider.Model, url, resp.StatusCode)
+			if !observingBackground(ctx) {
+				log.Printf("[provider] openai response: model=%s url=%s status=%d", cfg.LlmProvider.Model, url, resp.StatusCode)
+			}
 			return resp, nil
 		}
 
 		lastErr = err
-		log.Printf("[provider] openai transport error: model=%s url=%s attempt=%d err=%v", cfg.LlmProvider.Model, url, attempt, err)
+		if !observingBackground(ctx) {
+			log.Printf("[provider] openai transport error: model=%s url=%s attempt=%d err=%v", cfg.LlmProvider.Model, url, attempt, err)
+		}
 		if attempt == settings.MaxAttempts || !shouldRetryTransportError(err, cfg) {
 			return nil, fmt.Errorf("send request: %w", err)
 		}
@@ -598,7 +604,9 @@ func callOpenAI(ctx context.Context, cfg Config, messages []Message, opts CallOp
 	capture.writeResponseBody(respBody)
 
 	if resp.StatusCode != http.StatusOK {
-		log.Printf("[provider] openai non-200: model=%s url=%s status=%d body=%s", cfg.LlmProvider.Model, strings.TrimRight(cfg.LlmProvider.BaseURL, "/")+"/chat/completions", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		if !observingBackground(ctx) {
+			log.Printf("[provider] openai non-200: model=%s url=%s status=%d body=%s", cfg.LlmProvider.Model, strings.TrimRight(cfg.LlmProvider.BaseURL, "/")+"/chat/completions", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		}
 		if isReasoningContentRequiredError(resp.StatusCode, respBody) {
 			if retryMessages, changed := backfillAssistantMessagesMissingReasoningContent(normalizedMessages); changed {
 				log.Printf("[provider] retrying with backfilled assistant reasoning_content: messages=%d", len(retryMessages))
@@ -610,6 +618,9 @@ func callOpenAI(ctx context.Context, cfg Config, messages []Message, opts CallOp
 				log.Printf("[provider] endpoint rejected disabling thinking; retrying once with reasoning_effort=%s model=%s", retryOpts.ReasoningEffort, cfg.LlmProvider.Model)
 				return callOpenAI(ctx, cfg, normalizedMessages, retryOpts)
 			}
+		}
+		if observingBackground(ctx) {
+			return nil, fmt.Errorf("API error %d", resp.StatusCode)
 		}
 		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(respBody))
 	}
