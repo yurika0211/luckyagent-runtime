@@ -165,6 +165,7 @@ func (idx *Indexer) IndexTextContext(ctx context.Context, source, title, content
 		}
 	}
 
+	addedTokens := estimateChunkMapTokens(stagedChunks)
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	var oldChunkIDs []string
@@ -179,6 +180,7 @@ func (idx *Indexer) IndexTextContext(ctx context.Context, source, title, content
 		return nil, fmt.Errorf("replace document %s: %w", doc.ID, err)
 	}
 	for _, cid := range oldChunkIDs {
+		idx.stats.TotalTokens -= estimatedChunkTokens(idx.chunks[cid])
 		delete(idx.chunks, cid)
 	}
 	for id, chunk := range stagedChunks {
@@ -187,7 +189,7 @@ func (idx *Indexer) IndexTextContext(ctx context.Context, source, title, content
 	idx.documents[docID] = doc
 	idx.stats.DocumentCount = len(idx.documents)
 	idx.stats.ChunkCount = len(idx.chunks)
-	idx.stats.TotalTokens = estimateChunkMapTokens(idx.chunks)
+	idx.stats.TotalTokens += addedTokens
 	idx.stats.LastIndexed = doc.IndexedAt
 	idx.stats.Sources[source] = len(rawChunks)
 
@@ -222,28 +224,19 @@ func (idx *Indexer) replaceInMemoryStore(chunks map[string]*Chunk, vectors map[s
 	return nil
 }
 
-func estimateChunkMapTokens(chunks map[string]*Chunk) int {
-	total := 0
-	for _, chunk := range chunks {
-		if chunk == nil {
-			continue
-		}
-		runes := len([]rune(chunk.Content))
-		total += (runes + 3) / 4
+func estimatedChunkTokens(c *Chunk) int {
+	if c == nil {
+		return 0
 	}
-	return total
+	return (runeCount(c.Content) + 3) / 4
 }
 
-func (idx *Indexer) rollbackChunks(chunkIDs []string) {
-	if len(chunkIDs) == 0 {
-		return
+func estimateChunkMapTokens(chunks map[string]*Chunk) int {
+	total := 0
+	for _, c := range chunks {
+		total += estimatedChunkTokens(c)
 	}
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	for _, id := range chunkIDs {
-		idx.store.Delete(id)
-		delete(idx.chunks, id)
-	}
+	return total
 }
 
 func embeddingBatchSizeFromEnv() int {
@@ -349,13 +342,13 @@ func (idx *Indexer) RemoveDocument(docID string) bool {
 		}
 	}
 	for _, cid := range doc.Chunks {
+		idx.stats.TotalTokens -= estimatedChunkTokens(idx.chunks[cid])
 		delete(idx.chunks, cid)
 	}
 
 	delete(idx.documents, docID)
 	idx.stats.DocumentCount = len(idx.documents)
 	idx.stats.ChunkCount = len(idx.chunks)
-	idx.stats.TotalTokens = estimateChunkMapTokens(idx.chunks)
 	delete(idx.stats.Sources, doc.Path)
 
 	return true
@@ -470,6 +463,16 @@ func splitChunks(text string, chunkSize, overlap int) []string {
 			if runeCount(sb.String())+runeCount(s) > chunkSize && sb.Len() > 0 {
 				finalChunks = append(finalChunks, sb.String())
 				sb.Reset()
+			}
+			// A sentence may itself be longer than the entire window.
+			// Emit full windows and retain the last part for the next sentence.
+			if runeCount(s) > chunkSize {
+				rest := []rune(s)
+				for len(rest) > chunkSize {
+					finalChunks = append(finalChunks, string(rest[:chunkSize]))
+					rest = rest[chunkSize-overlap:]
+				}
+				s = string(rest)
 			}
 			sb.WriteString(s)
 		}

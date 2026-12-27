@@ -195,6 +195,8 @@ func (p *Persistence) Load(m *RAGManager) (int, error) {
 		indexer.chunks[k] = &cp
 	}
 	indexer.stats = pd.Stats
+	// Rebuild the starting total even for snapshots written without this statistic.
+	indexer.stats.TotalTokens = estimateChunkMapTokens(indexer.chunks)
 	indexer.stats.Sources = make(map[string]int)
 	for k, v := range pd.Stats.Sources {
 		indexer.stats.Sources[k] = v
