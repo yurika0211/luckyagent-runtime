@@ -35,6 +35,7 @@ type Metadata struct {
 	Scope     string
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	State     string
 }
 
 // Store is a local, file-backed credential vault. The KEK is deliberately
@@ -67,7 +68,7 @@ func NewStore(homeDir string) (*Store, error) {
 	}
 
 	dbPath := filepath.Join(runtimeDir, "credentials.db")
-	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on")
+	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on&_txlock=immediate")
 	if err != nil {
 		zero(kek)
 		return nil, fmt.Errorf("open credential database: %w", err)
@@ -117,6 +118,17 @@ func (s *Store) PutBytes(ctx context.Context, id, kind, scope string, value []by
 }
 
 func (s *Store) put(ctx context.Context, id, kind, scope string, value []byte) error {
+	if s == nil {
+		return errors.New("credential store is closed")
+	}
+	return s.write(ctx, s.db, id, kind, scope, value, aadVersion)
+}
+
+type executor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func (s *Store) write(ctx context.Context, db executor, id, kind, scope string, value []byte, version int) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("credential store is closed")
 	}
@@ -146,7 +158,7 @@ func (s *Store) put(ctx context.Context, id, kind, scope string, value []byte) e
 	}
 	defer zero(dek)
 
-	aad := associatedData(id, kind, scope)
+	aad := associatedData(id, kind, scope, version)
 	ciphertext, nonce, err := seal(dek, value, aad)
 	if err != nil {
 		return fmt.Errorf("encrypt credential: %w", err)
@@ -157,7 +169,7 @@ func (s *Store) put(ctx context.Context, id, kind, scope string, value []byte) e
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err = s.db.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 		INSERT INTO credentials
 			(id, kind, scope, ciphertext, nonce, wrapped_dek, wrap_nonce, key_id, aad_version, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -171,7 +183,7 @@ func (s *Store) put(ctx context.Context, id, kind, scope string, value []byte) e
 			key_id = excluded.key_id,
 			aad_version = excluded.aad_version,
 			updated_at = excluded.updated_at`,
-		id, kind, scope, ciphertext, nonce, wrappedDEK, wrapNonce, keyID, aadVersion, now, now)
+		id, kind, scope, ciphertext, nonce, wrappedDEK, wrapNonce, keyID, version, now, now)
 	if err != nil {
 		return fmt.Errorf("save credential: %w", err)
 	}
@@ -197,10 +209,18 @@ func (s *Store) WithCredential(ctx context.Context, id string, fn func([]byte) e
 		return err
 	}
 
+	return s.read(ctx, s.db, id, aadVersion, func(_, _ string, b []byte) error { return fn(b) })
+}
+
+type reader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func (s *Store) read(ctx context.Context, db reader, id string, want int, fn func(string, string, []byte) error) error {
 	var kind, scope, keyID string
 	var ciphertext, nonce, wrappedDEK, wrapNonce []byte
 	var version int
-	err = s.db.QueryRowContext(ctx, `
+	err := db.QueryRowContext(ctx, `
 		SELECT kind, scope, ciphertext, nonce, wrapped_dek, wrap_nonce, key_id, aad_version
 		FROM credentials WHERE id = ?`, id).Scan(
 		&kind, &scope, &ciphertext, &nonce, &wrappedDEK, &wrapNonce, &keyID, &version)
@@ -213,11 +233,11 @@ func (s *Store) WithCredential(ctx context.Context, id string, fn func([]byte) e
 	if keyID != keyIDForStore() {
 		return fmt.Errorf("credential %q uses unsupported key %q", id, keyID)
 	}
-	if version != aadVersion {
+	if version != want {
 		return fmt.Errorf("credential %q uses unsupported AAD version %d", id, version)
 	}
 
-	aad := associatedData(id, kind, scope)
+	aad := associatedData(id, kind, scope, version)
 	dek, err := open(s.kek, wrappedDEK, wrapNonce, wrapAssociatedData(aad))
 	if err != nil {
 		return fmt.Errorf("unwrap credential key: %w", err)
@@ -231,7 +251,7 @@ func (s *Store) WithCredential(ctx context.Context, id string, fn func([]byte) e
 	if err := contextErr(ctx); err != nil {
 		return err
 	}
-	return fn(plaintext)
+	return fn(kind, scope, plaintext)
 }
 
 // List returns metadata only; credential values are never returned.
@@ -240,7 +260,7 @@ func (s *Store) List(ctx context.Context) ([]Metadata, error) {
 		return nil, fmt.Errorf("credential store is closed")
 	}
 	ctx = ensureContext(ctx)
-	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, scope, created_at, updated_at FROM credentials`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, scope, created_at, updated_at, COALESCE(`+effectiveState+`,'legacy') FROM credentials LEFT JOIN credential_recipes USING(id)`)
 	if err != nil {
 		return nil, fmt.Errorf("list credentials: %w", err)
 	}
@@ -250,7 +270,7 @@ func (s *Store) List(ctx context.Context) ([]Metadata, error) {
 	for rows.Next() {
 		var item Metadata
 		var created, updated string
-		if err := rows.Scan(&item.ID, &item.Kind, &item.Scope, &created, &updated); err != nil {
+		if err := rows.Scan(&item.ID, &item.Kind, &item.Scope, &created, &updated, &item.State); err != nil {
 			return nil, fmt.Errorf("read credential metadata: %w", err)
 		}
 		item.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
@@ -307,7 +327,14 @@ func initSchema(db *sql.DB) error {
 		aad_version INTEGER NOT NULL,
 		created_at TEXT NOT NULL,
 		updated_at TEXT NOT NULL
-	)`)
+ );
+ CREATE TABLE IF NOT EXISTS credential_recipes (
+ id TEXT PRIMARY KEY REFERENCES credentials(id) ON DELETE CASCADE,
+ service TEXT NOT NULL, purpose TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL);
+ CREATE INDEX IF NOT EXISTS credential_service ON credential_recipes(service);
+ CREATE TRIGGER IF NOT EXISTS credential_replaced AFTER UPDATE ON credentials
+ BEGIN DELETE FROM credential_recipes WHERE id=OLD.id; END;
+ CREATE TABLE IF NOT EXISTS credential_events (at INTEGER NOT NULL,id TEXT NOT NULL,event TEXT NOT NULL);`)
 	if err != nil {
 		return fmt.Errorf("initialize credential database: %w", err)
 	}
@@ -405,8 +432,8 @@ type aadEnvelope struct {
 	Version      int    `json:"version"`
 }
 
-func associatedData(id, kind, scope string) []byte {
-	data, _ := json.Marshal(aadEnvelope{CredentialID: id, Kind: kind, Scope: scope, Version: aadVersion})
+func associatedData(id, kind, scope string, version int) []byte {
+	data, _ := json.Marshal(aadEnvelope{CredentialID: id, Kind: kind, Scope: scope, Version: version})
 	return data
 }
 
