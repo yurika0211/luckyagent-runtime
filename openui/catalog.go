@@ -4,6 +4,7 @@
 package openui
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -23,6 +24,8 @@ const (
 	StateStreaming    = "streaming"
 	StateComplete     = "complete"
 	StateWaitingInput = "waiting_input"
+
+	maxOpenUIActionPayloadBytes = 65536
 )
 
 // Spec is one allowed component.
@@ -315,17 +318,19 @@ func hasAnyRequired(props map[string]any, alternatives []string) bool {
 // set, the version and operation must be present; the owning service still
 // decides whether that version is current.
 type Action struct {
-	TreeID        string         `json:"tree_id"`
-	WidgetID      string         `json:"widget_id"`
-	Values        map[string]any `json:"values,omitempty"`
-	ActionID      string         `json:"action_id,omitempty"`
-	ChartID       string         `json:"chart_id,omitempty"`
-	SchemaVersion int            `json:"schema_version,omitempty"`
-	DataVersion   int64          `json:"data_version,omitempty"`
-	Operation     string         `json:"operation,omitempty"` // apply | observe
+	TreeID        string          `json:"tree_id"`
+	WidgetID      string          `json:"widget_id"`
+	Values        map[string]any  `json:"values,omitempty"`
+	ActionID      string          `json:"action_id,omitempty"`
+	Payload       json.RawMessage `json:"payload,omitempty"`
+	ChartID       string          `json:"chart_id,omitempty"`
+	SchemaVersion int             `json:"schema_version,omitempty"`
+	DataVersion   int64           `json:"data_version,omitempty"`
+	Operation     string          `json:"operation,omitempty"` // apply | observe | widget operation
 }
 
-// ValidateAction checks identifiers only. Policy is applied by the Agent.
+// ValidateAction checks identifiers, optional payload JSON, and chart contract fields.
+// Policy is applied by the Agent.
 func ValidateAction(action Action) error {
 	if strings.TrimSpace(action.TreeID) == "" {
 		return fmt.Errorf("ui action missing tree_id")
@@ -333,10 +338,25 @@ func ValidateAction(action Action) error {
 	if strings.TrimSpace(action.WidgetID) == "" {
 		return fmt.Errorf("ui action missing widget_id")
 	}
+	trimmedPayload := bytes.TrimSpace(action.Payload)
+	hasPayload := len(trimmedPayload) > 0 && !bytes.Equal(trimmedPayload, []byte("null"))
+	if len(action.Payload) > 0 {
+		if len(action.Payload) > maxOpenUIActionPayloadBytes {
+			return fmt.Errorf("ui action payload exceeds %d bytes", maxOpenUIActionPayloadBytes)
+		}
+		if len(trimmedPayload) == 0 || !json.Valid(trimmedPayload) {
+			return fmt.Errorf("ui action payload must be valid JSON")
+		}
+	}
 	action.ChartID = strings.TrimSpace(action.ChartID)
 	action.Operation = strings.ToLower(strings.TrimSpace(action.Operation))
 	if action.ChartID == "" {
-		if action.SchemaVersion != 0 || action.DataVersion != 0 || action.Operation != "" {
+		if action.SchemaVersion != 0 || action.DataVersion != 0 {
+			return fmt.Errorf("ui action chart fields require chart_id")
+		}
+		if (action.Operation == "apply" || action.Operation == "observe") &&
+			strings.TrimSpace(action.ActionID) == "" &&
+			!hasPayload {
 			return fmt.Errorf("ui action chart fields require chart_id")
 		}
 		return nil
