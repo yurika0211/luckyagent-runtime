@@ -58,6 +58,7 @@ type WindowsHostFocusProvider struct {
 
 	mu           sync.Mutex
 	proc         helperProcess
+	procDone     chan struct{}
 	enc          *json.Encoder
 	desiredOwn   bool
 	desiredApp   bool
@@ -166,19 +167,10 @@ func (p *WindowsHostFocusProvider) ConfigureCapture(ctx context.Context, allowOw
 	p.desiredTitle = allowWindowTitle
 	anyAuth := allowOwnFocus || allowForegroundApp || allowWindowTitle
 	if !anyAuth {
-		proc := p.proc
-		enc := p.enc
-		p.proc = nil
-		p.enc = nil
+		stop := p.detachHelperLocked()
 		p.latest = FocusObservation{State: FocusStateIdleNoWindow, Reason: "unauthorized_or_paused"}
 		p.mu.Unlock()
-		if enc != nil {
-			_ = enc.Encode(winhost.Command{Op: winhost.OpShutdown})
-		}
-		if proc != nil {
-			_ = proc.Stdin().Close()
-			_ = proc.Wait()
-		}
+		stop()
 		return nil
 	}
 	if err := p.ensureRunningLocked(ctx); err != nil {
@@ -234,7 +226,12 @@ func (p *WindowsHostFocusProvider) ensureRunningLocked(ctx context.Context) erro
 	p.enc = json.NewEncoder(proc.Stdin())
 	p.retryBackoff = 0
 	p.lastErr = ""
-	go p.readLoop(proc)
+	done := make(chan struct{})
+	p.procDone = done
+	go func() {
+		defer close(done)
+		p.readLoop(proc)
+	}()
 	return nil
 }
 
@@ -265,7 +262,7 @@ func (p *WindowsHostFocusProvider) readLoop(proc helperProcess) {
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			continue
 		}
-		p.handleEvent(ev)
+		p.handleEvent(proc, ev)
 	}
 	scanErr := scanner.Err()
 	waitErr := proc.Wait()
@@ -273,6 +270,7 @@ func (p *WindowsHostFocusProvider) readLoop(proc helperProcess) {
 	p.mu.Lock()
 	if p.proc == proc {
 		p.proc = nil
+		p.procDone = nil
 		p.enc = nil
 		reason := "helper_disconnected"
 		if scanErr != nil {
@@ -294,8 +292,12 @@ func (p *WindowsHostFocusProvider) readLoop(proc helperProcess) {
 	p.mu.Unlock()
 }
 
-func (p *WindowsHostFocusProvider) handleEvent(ev winhost.Event) {
+func (p *WindowsHostFocusProvider) handleEvent(proc helperProcess, ev winhost.Event) {
 	p.mu.Lock()
+	if p.proc != proc {
+		p.mu.Unlock()
+		return
+	}
 	switch ev.Type {
 	case winhost.EventReady:
 		if strings.TrimSpace(ev.Session) != "" {
@@ -470,26 +472,35 @@ func (p *WindowsHostFocusProvider) Notify(ctx context.Context, title, body, appN
 	return p.runOnce(ctx, exePath, title, body, appName)
 }
 
-// Close shuts down the Windows helper process cleanly.
-func (p *WindowsHostFocusProvider) Close() error {
-	p.mu.Lock()
-	p.closed = true
-	proc := p.proc
-	enc := p.enc
-	p.proc = nil
-	p.enc = nil
+// Detach under mu so a replacement cannot inherit a pending notification.
+// The reader owns Wait. Shutdown joins that reader outside the provider lock.
+func (p *WindowsHostFocusProvider) detachHelperLocked() func() {
+	proc, enc, done := p.proc, p.enc, p.procDone
+	p.proc, p.enc, p.procDone = nil, nil, nil
 	for id, ch := range p.pending {
 		close(ch)
 		delete(p.pending, id)
 	}
+	return func() {
+		if enc != nil {
+			_ = enc.Encode(winhost.Command{Op: winhost.OpShutdown})
+		}
+		if proc != nil {
+			_ = proc.Stdin().Close()
+		}
+		if done != nil {
+			<-done
+		}
+	}
+}
+
+// Close shuts down the Windows helper process cleanly.
+func (p *WindowsHostFocusProvider) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	stop := p.detachHelperLocked()
 	p.mu.Unlock()
-	if enc != nil {
-		_ = enc.Encode(winhost.Command{Op: winhost.OpShutdown})
-	}
-	if proc != nil {
-		_ = proc.Stdin().Close()
-		_ = proc.Wait()
-	}
+	stop()
 	return nil
 }
 
