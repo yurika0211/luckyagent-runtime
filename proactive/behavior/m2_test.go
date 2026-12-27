@@ -254,6 +254,19 @@ func TestGlobalClaimAckUnknownAndQuotaRace(t *testing.T) {
 	if err != nil || !already {
 		t.Fatalf("repeat AckDelivery: already=%v err=%v", already, err)
 	}
+	// Restore eligibility after the quota probe before testing expiry.
+	if _, err := store.EvaluateRecommendation(ctx, "user-1", "rec-b", "idle", "v2", nil, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	// A previously eligible notification must not be claimed at expiry.
+	if _, claimed, err := store.ClaimRecommendation(ctx, "user-1", "rec-b", "late", 2, now.Add(time.Hour)); claimed || !errors.Is(err, ErrRecommendationNot) {
+		t.Errorf("expired claim accepted: claimed=%t err=%v", claimed, err)
+	}
+	// A delayed failure callback must not reopen a committed delivery.
+	_ = store.MarkDeliveryUnknown(ctx, "user-1", "rec-a", "dev-1", clmA.ClaimToken, now.Add(11*time.Minute))
+	if err := store.ReconcileUnknownDelivery(ctx, "user-1", "rec-a", "dev-1", clmA.ClaimToken, ReconcileNeverSubmitted, now.Add(12*time.Minute)); err == nil {
+		t.Error("committed delivery released after delayed failure")
+	}
 	var lastConsumed string
 	if err := store.db.QueryRowContext(ctx, `SELECT last_consumed_at FROM attention_daily_budget WHERE scope_id = 'user-1'`).Scan(&lastConsumed); err != nil {
 		t.Fatalf("query last_consumed_at: %v", err)
@@ -465,7 +478,7 @@ func TestCanResumeSnapshotChecksHeadAndMatchProposalHead(t *testing.T) {
 	// Publish seq 3 matching the original proposal's intent -> MatchProposalHead & CanResumeSnapshot pass.
 	if _, err := store.InsertEvent(ctx, BehaviorEvent{
 		EventID: "ev-3", DeviceID: "dev-a", Source: "own_focus", ScopeID: "user-1",
-		GrantGeneration: gen, Summary: "Back to shipping m2", ObservedAt: now.Add(3*time.Minute), ReceivedAt: now.Add(3*time.Minute), ExpiresAt: now.Add(time.Hour),
+		GrantGeneration: gen, Summary: "Back to shipping m2", ObservedAt: now.Add(3 * time.Minute), ReceivedAt: now.Add(3 * time.Minute), ExpiresAt: now.Add(time.Hour),
 	}); err != nil {
 		t.Fatal(err)
 	}

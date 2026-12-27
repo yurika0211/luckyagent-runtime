@@ -102,15 +102,24 @@ func (s *Store) ClaimRecommendation(ctx context.Context, scopeID, recommendation
 		return DeliveryClaim{}, false, err
 	}
 
-	var recState string
+	var rec Recommendation
+	rec.ScopeID = scopeID
 	var needsReval int
 	err = tx.QueryRowContext(ctx, `
-		SELECT state, needs_revalidation FROM proactive_recommendations
-		WHERE scope_id = ? AND recommendation_id = ?`, scopeID, recommendationID).Scan(&recState, &needsReval)
+		SELECT state, needs_revalidation, evaluated_intent_seq, grant_source, grant_device_id, grant_generation FROM proactive_recommendations
+		WHERE scope_id = ? AND recommendation_id = ?`, scopeID, recommendationID).Scan(&rec.State, &needsReval, &rec.EvaluatedIntentSeq, &rec.GrantSource, &rec.GrantDeviceID, &rec.GrantGeneration)
 	if err != nil {
 		return DeliveryClaim{}, false, err
 	}
-	if recState != RecStateEligible || needsReval == 1 {
+	if rec.State != RecStateEligible || needsReval == 1 {
+		return DeliveryClaim{}, false, ErrRecommendationNot
+	}
+
+	_, valid, err := currentRecommendationIntent(ctx, tx, rec, now)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return DeliveryClaim{}, false, err
+	}
+	if !valid {
 		return DeliveryClaim{}, false, ErrRecommendationNot
 	}
 
@@ -274,14 +283,22 @@ func (s *Store) MarkDeliveryUnknown(ctx context.Context, scopeID, recommendation
 		}
 	}()
 
-	var curDevice, curToken, resID string
+	var curDevice, curToken, curState, resID string
 	if err := tx.QueryRowContext(ctx, `
-		SELECT device_id, claim_token, reservation_id FROM delivery_claims
-		WHERE scope_id = ? AND recommendation_id = ?`, scopeID, recommendationID).Scan(&curDevice, &curToken, &resID); err != nil {
+		SELECT device_id, claim_token, state, reservation_id FROM delivery_claims
+		WHERE scope_id = ? AND recommendation_id = ?`, scopeID, recommendationID).Scan(&curDevice, &curToken, &curState, &resID); err != nil {
 		return err
 	}
 	if curDevice != deviceID || curToken != claimToken {
 		return ErrDeviceMismatch
+	}
+	// A delayed timeout must not roll back an acknowledgement, a release
+	// or a completed reconciliation.
+	if curState == ClaimStateUnknown {
+		return nil
+	}
+	if curState != ClaimStateClaimed {
+		return fmt.Errorf("behavior: cannot mark claim in state %s unknown", curState)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE delivery_claims SET state = ? WHERE recommendation_id = ?`, ClaimStateUnknown, recommendationID); err != nil {
@@ -359,7 +376,7 @@ func (s *Store) ReconcileUnknownDelivery(ctx context.Context, scopeID, recommend
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE proactive_recommendations SET state = ?, updated_at = ?
-			WHERE recommendation_id = ?`, RecStateEligible, ts, recommendationID); err != nil {
+			WHERE recommendation_id = ? AND state = ? AND needs_revalidation = 0`, RecStateEligible, ts, recommendationID, RecStateClaimed); err != nil {
 			return err
 		}
 	case ReconcileUncertain:
