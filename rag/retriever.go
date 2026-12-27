@@ -2,8 +2,8 @@ package rag
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	toolrag "github.com/yurika0211/luckyagent-tools/rag"
 	"math"
@@ -50,6 +50,7 @@ type Retriever struct {
 	embedder embedderpkg.Embedder
 	mu       sync.RWMutex
 	config   RetrieverConfig
+	health   queryHealth
 }
 
 func NewRetriever(store VectorStoreBackend, indexer *Indexer, embedder embedderpkg.Embedder, config RetrieverConfig) *Retriever {
@@ -85,47 +86,33 @@ func (r *Retriever) Search(ctx context.Context, query string) ([]RetrievalResult
 
 // SearchWithConfig queries the knowledge base with per-call retrieval settings.
 // It does not mutate the retriever's shared configuration.
-func (r *Retriever) SearchWithConfig(ctx context.Context, query string, config RetrieverConfig) ([]RetrievalResult, error) {
+func (r *Retriever) SearchWithConfig(ctx context.Context, query string, config RetrieverConfig) (out []RetrievalResult, err error) {
 	config = normalizeRetrieverConfig(config)
-	start := time.Now()
-
-	// Embed the query
-	queryVec, err := r.embedder.Embed(ctx, query)
-	if err != nil {
-		durationMs := time.Since(start).Milliseconds()
-		status := "failed"
-		if config.UseHybrid {
-			status = "lexical_fallback"
+	observation := queryObservation{started: time.Now(), reason: "canceled"}
+	defer func() { r.recordQuery(observation, len(out), err) }()
+	queryVec, embedErr := r.queryVector(ctx, query, &observation)
+	if embedErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		logger.Warn("rag query embedding failed",
-			"query_hash", ragQueryHash(query),
-			"query_len", len(query),
-			"top_k", config.TopK,
-			"min_score", config.MinScore,
-			"use_hybrid", config.UseHybrid,
-			"dense_weight", config.DenseWeight,
-			"use_mmr", config.UseMMR,
-			"filter_source", config.FilterSource,
-			"duration_ms", durationMs,
-			"error", err,
-		)
-		appendRAGRetrievalFileLog(map[string]any{
-			"status":        status,
-			"query":         query,
-			"query_len":     len(query),
-			"top_k":         config.TopK,
-			"min_score":     config.MinScore,
-			"use_hybrid":    config.UseHybrid,
-			"dense_weight":  config.DenseWeight,
-			"use_mmr":       config.UseMMR,
-			"filter_source": config.FilterSource,
-			"duration_ms":   durationMs,
-			"error":         err.Error(),
-		})
+		if errors.Is(embedErr, context.Canceled) {
+			return nil, context.Canceled
+		}
 		if !config.UseHybrid {
-			return nil, fmt.Errorf("embed query: %w", err)
+			switch observation.reason {
+			case "config":
+				return nil, embedderpkg.ErrConfigRejected
+			case "input":
+				return nil, embedderpkg.ErrInputRejected
+			case "unknown_400":
+				return nil, embedderpkg.ErrBadRequest
+			case "cooldown":
+				return nil, ErrQueryCooldown
+			default:
+				return nil, ErrQueryEmbedding
+			}
 		}
-		queryVec = nil
+		observation.fallback = true
 	}
 
 	// Search with a larger pool for MMR
@@ -172,7 +159,7 @@ func (r *Retriever) SearchWithConfig(ctx context.Context, query string, config R
 	}
 
 	// Enrich with chunk content
-	out := make([]RetrievalResult, len(filtered))
+	out = make([]RetrievalResult, len(filtered))
 	for i, sr := range filtered {
 		chunk, _ := r.indexer.GetChunk(sr.ID)
 		content := ""
@@ -203,43 +190,10 @@ func (r *Retriever) SearchWithConfig(ctx context.Context, query string, config R
 		}
 	}
 
-	durationMs := time.Since(start).Milliseconds()
-	logger.Info("rag retrieval completed",
-		"query_hash", ragQueryHash(query),
-		"query_len", len(query),
-		"candidates", len(results),
-		"matched", len(filtered),
-		"returned", len(out),
-		"top_k", config.TopK,
-		"min_score", config.MinScore,
-		"use_hybrid", config.UseHybrid,
-		"dense_weight", config.DenseWeight,
-		"use_mmr", config.UseMMR,
-		"filter_source", config.FilterSource,
-		"duration_ms", durationMs,
-	)
-	appendRAGRetrievalFileLog(map[string]any{
-		"status":        "completed",
-		"query":         query,
-		"query_len":     len(query),
-		"candidates":    len(results),
-		"matched":       len(filtered),
-		"returned":      len(out),
-		"top_k":         config.TopK,
-		"min_score":     config.MinScore,
-		"use_hybrid":    config.UseHybrid,
-		"dense_weight":  config.DenseWeight,
-		"use_mmr":       config.UseMMR,
-		"filter_source": config.FilterSource,
-		"duration_ms":   durationMs,
-	})
-
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
-}
-
-func ragQueryHash(query string) string {
-	sum := sha256.Sum256([]byte(query))
-	return fmt.Sprintf("%x", sum[:6])
 }
 
 func normalizeRetrieverConfig(config RetrieverConfig) RetrieverConfig {
@@ -288,7 +242,7 @@ func appendRAGRetrievalFileLog(fields map[string]any) {
 	fields["timestamp"] = time.Now().Format(time.RFC3339Nano)
 	data, err := json.Marshal(fields)
 	if err != nil {
-		logger.Warn("rag retrieval file log marshal failed", "error", err)
+		logger.Warn("rag retrieval file log marshal failed")
 		return
 	}
 	data = append(data, '\n')
@@ -296,15 +250,15 @@ func appendRAGRetrievalFileLog(fields map[string]any) {
 	ragRetrievalLogMu.Lock()
 	defer ragRetrievalLogMu.Unlock()
 
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
-		logger.Warn("rag retrieval file log open failed", "path", logPath, "error", err)
+		logger.Warn("rag retrieval file log open failed")
 		return
 	}
 	defer f.Close()
 
 	if _, err := f.Write(data); err != nil {
-		logger.Warn("rag retrieval file log write failed", "path", logPath, "error", err)
+		logger.Warn("rag retrieval file log write failed")
 	}
 }
 

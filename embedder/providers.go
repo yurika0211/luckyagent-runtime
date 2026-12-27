@@ -346,6 +346,7 @@ func doEmbeddingRequestWithRetry(ctx context.Context, client *http.Client, req *
 		}
 		attemptReq.Header = req.Header.Clone()
 
+		recordHTTPAttempt(ctx)
 		resp, err := client.Do(attemptReq)
 		if err == nil {
 			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
@@ -419,9 +420,15 @@ func readEmbeddingStatusError(resp *http.Response) error {
 		return fmt.Errorf("unexpected nil response")
 	}
 	if resp.Body == nil {
+		if resp.StatusCode == http.StatusBadRequest {
+			return ErrBadRequest
+		}
 		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusBadRequest {
+		return classifyBadRequest(body)
+	}
 	snippet := strings.TrimSpace(string(body))
 	if snippet == "" {
 		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
@@ -529,6 +536,7 @@ func (o *OllamaEmbedder) EmbedBatch(ctx context.Context, texts []string) ([][]fl
 			return nil, fmt.Errorf("create Ollama request: %w", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
+		recordHTTPAttempt(ctx)
 		resp, err := client.Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("send Ollama request: %w", err)

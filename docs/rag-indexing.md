@@ -5,3 +5,11 @@ IndexText targets 512 Unicode code points with 64 code points of overlap. Paragr
 Token counts use the sum of each chunk's rune count divided by four and rounded up. Indexing stages new counts outside the lock, then subtracts replaced chunks and adds the staged total only after a successful store write. Removal subtracts the deleted chunks. Loading an index recomputes the initial count.
 
 Run the synthetic scaling check with `go test -run '^$' -bench '^BenchmarkIndexSingleChunkDocuments$' -benchmem ./rag`.
+
+## Query embedding failures
+
+A retriever suppresses new vector calls for 60 seconds after a structured HTTP 400 explicitly rejects the model or embedding configuration. One search can probe at expiry. Replacing the embedder clears the cooldown and prevents late responses from changing the new configuration. Input rejections and unclassified errors do not trigger suppression.
+
+Hybrid searches can still return lexical matches. Vector-only searches return typed errors, including `ErrQueryCooldown` for suppressed calls. Cancellation is propagated. `Retriever.QueryStats` separates accepted searches, calls to Embed, HTTP client attempts observed by native providers (including retries), rejection types, suppression, probes, fallback attempts, lexical hits, empty results, failures and cancellation. A cache hit can have zero HTTP attempts. Third-party transports are opaque.
+
+The optional `LH_RAG_RETRIEVAL_LOG` contains status, admission reason, call/fallback flags, counters and latency. Query hashes, content, source paths, result identifiers, vectors and upstream response bodies are excluded.
