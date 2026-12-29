@@ -100,7 +100,7 @@ func (g *OAuthGrant) exchange(ctx context.Context, transport http.RoundTripper, 
 
 func (s *Store) loadManaged(ctx context.Context, tx *sql.Tx, id string) (e envelope, err error) {
 	err = s.read(ctx, tx, id, managedVersion, func(kind, scope string, b []byte) error {
-		if json.Unmarshal(b, &e) != nil || kind != "managed_http" || e.Recipe.Scope != scope || !e.valid(id) {
+		if json.Unmarshal(b, &e) != nil || kind != e.kind() || e.Recipe.Scope != scope || !e.valid(id) {
 			return ErrProfile
 		}
 		return nil

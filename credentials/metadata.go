@@ -28,7 +28,7 @@ var metadataTerm = regexp.MustCompile(`^[\pL\pN][\pL\pN_. ，。？！、?,-]{1,
 func MetadataQuery(query, scope, kind string) (string, string, error) {
 	q := strings.ToLower(strings.TrimSpace(query))
 	scope, err := NormalizeScope(scope)
-	if err != nil || strings.Contains(q, " or ") || strings.Contains(q, " and 1") || !metadataTerm.MatchString(q) || !label.MatchString(scope) || (kind != "" && kind != "generic" && kind != "managed_http") {
+	if err != nil || strings.Contains(q, " or ") || strings.Contains(q, " and 1") || !metadataTerm.MatchString(q) || !label.MatchString(scope) || (kind != "" && kind != "generic" && kind != "managed_http" && kind != NetEaseMailKind) {
 		return "", "", ErrRestricted
 	}
 	return q, scope, nil
@@ -56,7 +56,7 @@ func (s *Store) FindMetadata(ctx context.Context, query, scope, kind string) ([]
  FROM credentials c LEFT JOIN credential_recipes r ON c.id=r.id AND c.aad_version=2
  WHERE c.scope=? AND (?='' OR c.kind=?) AND
  ((c.aad_version=1 AND c.kind='generic') OR
- (c.aad_version=2 AND c.kind='managed_http' AND r.state='active' AND (r.expires=0 OR r.expires>unixepoch()))))
+ (c.aad_version=2 AND c.kind IN ('managed_http','managed_mail') AND r.state='active' AND (r.expires=0 OR r.expires>unixepoch()))))
  SELECT id,kind,scope,status,nickname,service,purpose FROM visible
  ORDER BY (lower(id)=? OR lower(nickname)=?) DESC,id LIMIT 513`, scope, kind, kind, q, q)
 	if err != nil {
@@ -72,7 +72,7 @@ func (s *Store) FindMetadata(ctx context.Context, query, scope, kind string) ([]
 		if _, err = ValidateID(m.Ref); err != nil {
 			return nil, ErrRestricted
 		}
-		if m.Kind == "managed_http" && (!label.MatchString(m.Alias) || !label.MatchString(m.Service) || !label.MatchString(m.Purpose)) {
+		if (m.Kind == "managed_http" || m.Kind == NetEaseMailKind) && (!label.MatchString(m.Alias) || !label.MatchString(m.Service) || !label.MatchString(m.Purpose)) {
 			return nil, ErrRestricted
 		}
 		out = append(out, m)
@@ -103,7 +103,7 @@ func rankMetadata(ctx context.Context, q string, rows []PublicMatch) []PublicMat
 	terms := []string{}
 	for _, v := range lexical.Unique(lexical.Terms(q)) {
 		switch v {
-		case "the", "for", "to", "my", "please", "and", "use", "find", "credential", "credentials", "generic", "managed_http", "key", "token", "password", "secret":
+		case "the", "for", "to", "my", "please", "and", "use", "find", "credential", "credentials", "generic", "managed_http", "managed_mail", "key", "token", "password", "secret":
 			continue
 		}
 		if utf8.RuneCountInString(v) >= 2 {
@@ -114,7 +114,7 @@ func rankMetadata(ctx context.Context, q string, rows []PublicMatch) []PublicMat
 	var labels, refs []string
 	for _, m := range rows {
 		corpus[m.Ref] = strings.NewReplacer("-", " ", "_", " ").Replace(strings.Join([]string{m.Ref, m.Alias, m.Service, m.Purpose}, " "))
-		if m.Kind == "managed_http" && publicWord.MatchString(m.Service) && publicWord.MatchString(m.Purpose) {
+		if (m.Kind == "managed_http" || m.Kind == NetEaseMailKind) && publicWord.MatchString(m.Service) && publicWord.MatchString(m.Purpose) {
 			labels = append(labels, m.Service+" "+m.Purpose)
 			refs = append(refs, m.Ref)
 		}

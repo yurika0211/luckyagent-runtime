@@ -36,12 +36,18 @@ func (g PluginGrant) ForPrincipal(principal string) PluginGrant {
 	return g
 }
 func (g PluginGrant) slot() string { return g.owner + "/" + g.Name }
+func (g PluginGrant) kind() string {
+	if g.IsNetEaseMail() {
+		return NetEaseMailKind
+	}
+	return "managed_http"
+}
 func (g PluginGrant) document() string {
 	b, _ := json.Marshal(struct {
 		PluginGrant
 		State string `json:"state"`
 		Kind  string `json:"kind"`
-	}{g, "active", "managed_http"})
+	}{g, "active", g.kind()})
 	return string(b)
 }
 
@@ -72,6 +78,9 @@ func (g PluginGrant) matches(e envelope) bool {
 	}
 	if g.IsTencentMap() {
 		return r == tencentMapRecipe() && e.OAuth == nil
+	}
+	if g.IsNetEaseMail() {
+		return r == neteaseMailRecipe() && e.OAuth == nil
 	}
 	return g.Permission == "http.read_status" &&
 		(g.Field == "access_token" && r.Auth == "bearer" || g.Field == "api_key" && r.Auth == "api_key")
@@ -137,7 +146,7 @@ func (s *Store) binding(ctx context.Context, db reader, g PluginGrant) (id, rev 
 	b := g.document()
 	var profile string
 	err = db.QueryRowContext(ctx, `SELECT c.id,p.revision,r.profile FROM plugin_credentials p JOIN credentials c ON p.id=c.id AND p.stamp=c.updated_at JOIN credential_recipes r ON r.id=c.id
- WHERE p.plugin=? AND p.grant_json=? AND c.aad_version=2 AND c.scope=? AND r.state IN ('active','backoff')`, g.slot(), b, g.Scope).Scan(&id, &rev, &profile)
+ WHERE p.plugin=? AND p.grant_json=? AND c.aad_version=2 AND c.kind=? AND c.scope=? AND r.state IN ('active','backoff')`, g.slot(), b, g.kind(), g.Scope).Scan(&id, &rev, &profile)
 	if err != nil || (g.revision != "" && rev != g.revision) || json.Unmarshal([]byte(profile), &r) != nil || !r.valid() || !g.matches(envelope{Recipe: r}) {
 		err = ErrRestricted
 	}
