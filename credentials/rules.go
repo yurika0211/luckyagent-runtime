@@ -33,7 +33,14 @@ func (s *Store) action(ctx context.Context, tx *sql.Tx, a Action) (string, strin
 	}
 	rev := ""
 	if a.Plugin != nil {
-		if a.Plugin.owner != ruleOwner(a.Principal) || !a.Plugin.Trusted || a.Operation != a.Plugin.Permission || len(a.Parameters) != 1 || a.Parameters["scope"] != a.Scope || a.Plugin.revision == "" || a.Plugin.Scope != a.Scope {
+		if a.Plugin.owner != ruleOwner(a.Principal) || !a.Plugin.Trusted || a.Plugin.revision == "" || a.Plugin.Scope != a.Scope {
+			return "", "", "", ErrRestricted
+		}
+		if a.Plugin.IsTencentMap() {
+			if TencentMapArguments(a.Operation, a.Parameters) != nil {
+				return "", "", "", ErrRestricted
+			}
+		} else if a.Operation != a.Plugin.Permission || len(a.Parameters) != 1 || a.Parameters["scope"] != a.Scope {
 			return "", "", "", ErrRestricted
 		}
 		id, r, _, err := s.binding(ctx, tx, *a.Plugin)
