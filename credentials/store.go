@@ -347,6 +347,12 @@ func initSchema(db *sql.DB) error {
  CREATE INDEX IF NOT EXISTS credential_service ON credential_recipes(service);
  CREATE TRIGGER IF NOT EXISTS credential_replaced AFTER UPDATE ON credentials
  BEGIN DELETE FROM credential_recipes WHERE id=OLD.id; END;
+ CREATE TABLE IF NOT EXISTS credential_rules(
+ rule_id TEXT PRIMARY KEY,id TEXT NOT NULL REFERENCES credentials(id) ON DELETE CASCADE,
+ fingerprint TEXT NOT NULL, session TEXT NOT NULL,expires INTEGER NOT NULL, operation TEXT NOT NULL,
+ caller TEXT NOT NULL,scope TEXT NOT NULL,UNIQUE(fingerprint,session));
+ CREATE TRIGGER IF NOT EXISTS credential_generation AFTER UPDATE OF ciphertext ON credentials
+ BEGIN DELETE FROM credential_rules WHERE id=OLD.id; END;
  CREATE TABLE IF NOT EXISTS plugin_credentials (
  plugin TEXT PRIMARY KEY,id TEXT NOT NULL REFERENCES credentials(id) ON DELETE CASCADE,
  grant_json TEXT NOT NULL, revision TEXT NOT NULL,stamp TEXT NOT NULL);

@@ -72,3 +72,30 @@ func TestCredentialMetadataRecipeStatus(t *testing.T) {
 		t.Fatal("revoked disclosed")
 	}
 }
+
+func TestNaturalMetadata(t *testing.T) {
+	s := fixture(t, t.TempDir())
+	ctx := context.Background()
+	if err := s.Put(ctx, "admin-demo", "generic", "work", "SYNTHETIC_PRIVATE"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ImportHTTP(ctx, "opaque-ref", []byte(strings.Replace(sample, "2000-01-01", "2099-01-01", 1))); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ q, kind, want string }{{"please find my admin credentials", "generic", "admin-demo"}, {"帮我查 admin 凭据", "generic", "admin-demo"}, {"check calendar events", "managed_http", "opaque-ref"}} {
+		hits, err := s.FindMetadata(ctx, tc.q, "work", tc.kind)
+		if err != nil || len(hits) != 1 || hits[0].Ref != tc.want {
+			t.Fatal(tc.q, err)
+		}
+	}
+	ranked := WithRecipeRanker(ctx, func(ctx context.Context, q string, docs []string) int {
+		if len(docs) != 1 || docs[0] != "calendar events" {
+			t.Fatal("unsafe projection")
+		}
+		return 0
+	})
+	hits, err := s.FindMetadata(ranked, "check schedule", "work", "managed_http")
+	if err != nil || len(hits) != 1 {
+		t.Fatal(err)
+	}
+}
