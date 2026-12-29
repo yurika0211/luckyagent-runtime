@@ -21,6 +21,13 @@ const effectiveState = "CASE WHEN state='active' AND expires!=0 AND expires<=uni
 // legacy storage format and never opt in to cross-session disclosure.
 func (s *Store) PutConfirmed(ctx context.Context, id, kind, scope string, b []byte) error {
 	ctx = context.WithValue(ensureContext(ctx), createOnly{}, true)
+	if strings.TrimSpace(kind) == NetEaseMailKind {
+		normalized, err := NormalizeScope(scope)
+		if err != nil || normalized != NetEaseMailScope {
+			return ErrProfile
+		}
+		return s.ImportNetEaseMail(ctx, id, b)
+	}
 	if strings.TrimSpace(kind) == tencentMapAuth {
 		normalized, err := NormalizeScope(scope)
 		if err != nil || normalized != TencentMapScope {
@@ -72,12 +79,13 @@ type OAuthGrant struct {
 	Expires    time.Time `json:"expires_at"`
 }
 type envelope struct {
-	Recipe   Recipe      `json:"recipe"`
-	OAuth    *OAuthGrant `json:"oauth,omitempty"`
-	Value    string      `json:"value,omitempty"`
-	State    string      `json:"state,omitempty"`
-	Retry    time.Time   `json:"retry_at,omitempty"`
-	Failures int         `json:"failures,omitempty"`
+	Recipe   Recipe        `json:"recipe"`
+	OAuth    *OAuthGrant   `json:"oauth,omitempty"`
+	Mail     *mailIdentity `json:"mail,omitempty"`
+	Value    string        `json:"value,omitempty"`
+	State    string        `json:"state,omitempty"`
+	Retry    time.Time     `json:"retry_at,omitempty"`
+	Failures int           `json:"failures,omitempty"`
 }
 
 var label = regexp.MustCompile(`^[\pL\pN_.-]{2,48}$`)
@@ -94,13 +102,28 @@ func (e envelope) valid(id string) bool {
 	}
 	public, _ := json.Marshal(r)
 	leaks := func(v string) bool { return v != "" && (bytes.Contains(public, []byte(v)) || strings.Contains(id, v)) }
+	if r.Auth == neteaseMailAuth {
+		return e.Mail.valid() && e.OAuth == nil && e.Value == "" && !leaks(e.Mail.Account) && !leaks(e.Mail.ClientCode)
+	}
+	if e.Mail != nil {
+		return false
+	}
 	if e.OAuth == nil {
 		return validToken(e.Value) && !leaks(e.Value)
 	}
 	g := e.OAuth
 	return g.validProvider() && g.TokenType == "Bearer" && r.Auth == "bearer" && e.Value == "" && validToken(g.Access) && !leaks(g.Access) && (g.Refresh == "" || validToken(g.Refresh) && !leaks(g.Refresh)) && !g.Expires.IsZero()
 }
+func (e envelope) kind() string {
+	if e.Recipe.Auth == neteaseMailAuth {
+		return NetEaseMailKind
+	}
+	return "managed_http"
+}
 func (r Recipe) valid() bool {
+	if r.Auth == neteaseMailAuth {
+		return r == neteaseMailRecipe()
+	}
 	if r.Auth == tencentMapAuth {
 		return r == tencentMapRecipe()
 	}
@@ -126,7 +149,7 @@ func (s *Store) ImportHTTP(ctx context.Context, id string, b []byte) error {
 	var e envelope
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
-	if len(b) > 65536 || dec.Decode(&e) != nil || dec.Decode(new(any)) != io.EOF || !e.valid(id) || e.Recipe.Auth == tencentMapAuth || e.State != "" || e.Failures != 0 || !e.Retry.IsZero() {
+	if len(b) > 65536 || dec.Decode(&e) != nil || dec.Decode(new(any)) != io.EOF || !e.valid(id) || (e.Recipe.Auth == tencentMapAuth || e.Recipe.Auth == neteaseMailAuth) || e.State != "" || e.Failures != 0 || !e.Retry.IsZero() {
 		return ErrProfile
 	}
 	e.State = "active"
@@ -158,7 +181,7 @@ func (s *Store) save(ctx context.Context, tx *sql.Tx, id string, e envelope, eve
 	if previous != "" {
 		ctx = context.WithValue(ctx, expectedGeneration{}, previous)
 	}
-	if err = s.write(ctx, tx, id, "managed_http", r.Scope, data, managedVersion); err != nil {
+	if err = s.write(ctx, tx, id, e.kind(), r.Scope, data, managedVersion); err != nil {
 		return err
 	}
 	if previous != "" {
@@ -195,10 +218,10 @@ func (s *Store) FindRecipe(ctx context.Context, session, q, scope string) (strin
 		return "", err
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.profile,`+effectiveState+` FROM credential_recipes r JOIN credentials c USING(id)
- WHERE c.scope=? AND c.aad_version=2 AND (r.service=? OR r.purpose=? OR
+ WHERE c.scope=? AND c.aad_version=2 AND c.kind='managed_http' AND (r.service=? OR r.purpose=? OR
  (r.id=? AND c.updated_at=? AND r.state='active' AND NOT EXISTS(
  SELECT 1 FROM credential_recipes rr JOIN credentials cc USING(id)
- WHERE cc.scope=? AND (rr.service=? OR rr.purpose=?))))
+ WHERE cc.scope=? AND cc.kind='managed_http' AND (rr.service=? OR rr.purpose=?))))
  ORDER BY r.id LIMIT 3`, scope, q, q, id, stamp, scope, q, q)
 	if err != nil {
 		return "", err
@@ -242,5 +265,5 @@ func (s *Store) FindRecipe(ctx context.Context, session, q, scope string) (strin
 }
 
 func (r Recipe) allows(req *http.Request, auth string) bool {
-	return r.Auth != tencentMapAuth && req != nil && req.URL != nil && req.Method == r.Method && req.URL.String() == "https://"+r.Host+r.Path && auth == r.Auth && (req.Host == "" || req.Host == r.Host) && req.ContentLength == 0
+	return r.Auth != tencentMapAuth && r.Auth != neteaseMailAuth && req != nil && req.URL != nil && req.Method == r.Method && req.URL.String() == "https://"+r.Host+r.Path && auth == r.Auth && (req.Host == "" || req.Host == r.Host) && req.ContentLength == 0
 }
