@@ -191,3 +191,37 @@ func TestHostKeySelectionAndScope(t *testing.T) {
 		t.Fatal("unexpected local fallback")
 	}
 }
+
+func TestDispatchAuthorization(t *testing.T) {
+	s := fixture(t, t.TempDir())
+	ctx := context.Background()
+	if s.Put(ctx, "demo", "generic", "default", "SYNTHETIC") != nil {
+		t.Fatal("fixture")
+	}
+	a, err := s.PinAction(ctx, Action{Credential: "demo", Caller: "cli", Session: "fresh", Operation: "terminal", Principal: "owner", Scope: "default"})
+	if err != nil || s.Remember(ctx, a, "allow_always") != nil {
+		t.Fatal("pin")
+	}
+	live := true
+	use := func(saved bool, want bool) {
+		t.Helper()
+		called := false
+		err := s.WithScopedCredential(WithApprovedAction(ctx, a, saved, func() bool { return live }), "demo", "default", func([]byte) error { called = true; return nil })
+		if called != want || (err == nil) != want {
+			t.Fatal("dispatch mismatch")
+		}
+	}
+	use(true, true)
+	list, err := s.Rules(ctx)
+	if err != nil || len(list) != 1 || s.RevokeRule(ctx, list[0].ID) != nil {
+		t.Fatal("revoke")
+	}
+	use(true, false)
+	live = false
+	use(false, false)
+	live = true
+	if s.Put(ctx, "demo", "generic", "default", "NEW_SYNTHETIC") != nil {
+		t.Fatal("replacement")
+	}
+	use(false, false)
+}

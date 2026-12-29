@@ -143,10 +143,48 @@ func (s *Store) RevokeRule(ctx context.Context, rule string) error {
 // PinAction binds an outstanding approval to a specific credential version.
 func (s *Store) PinAction(ctx context.Context, a Action) (Action, error) {
 	if a.Plugin != nil {
-		return a, nil
+		id, _, _, err := s.binding(ctx, s.db, *a.Plugin)
+		if err != nil {
+			return Action{}, ErrRestricted
+		}
+		a.Credential = id
 	}
 	if err := s.db.QueryRowContext(ctx, "SELECT updated_at FROM credentials WHERE id=? AND scope=?", a.Credential, a.Scope).Scan(&a.generation); err != nil {
 		return Action{}, ErrRestricted
 	}
 	return a, nil
+}
+
+// WithApprovedAction is called by the host after its gate and before dispatch.
+// Recheck the exact credential generation, session and (for reused or newly
+// saved rules) live rule in the same transaction that authorizes key use.
+type approvalKey struct{}
+type approvedAction struct {
+	action Action
+	saved  bool
+	live   func() bool
+}
+
+func WithApprovedAction(ctx context.Context, action Action, saved bool, live func() bool) context.Context {
+	return context.WithValue(ctx, approvalKey{}, approvedAction{action, saved, live})
+}
+func (s *Store) checkApproval(ctx context.Context, tx *sql.Tx, id string) error {
+	p, ok := ctx.Value(approvalKey{}).(approvedAction)
+	if !ok {
+		return nil
+	} // host-managed uses outside the interactive agent
+	if p.live == nil || !p.live() || ctx.Err() != nil {
+		return ErrRestricted
+	}
+	hash, session, ref, err := s.action(ctx, tx, p.action)
+	if err != nil || id != ref {
+		return ErrRestricted
+	}
+	if p.saved {
+		var found bool
+		if tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM credential_rules WHERE fingerprint=? AND (session='' OR (session=? AND expires>unixepoch())))", hash, session).Scan(&found) != nil || !found {
+			return ErrRestricted
+		}
+	}
+	return nil
 }

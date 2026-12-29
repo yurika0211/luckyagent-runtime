@@ -153,6 +153,9 @@ func (s *Store) withHTTP(ctx context.Context, id string, req *http.Request, clie
 		return err
 	}
 	defer tx.Rollback()
+	if s.checkApproval(ctx, tx, id) != nil {
+		return ErrRestricted
+	}
 	for _, check := range checks {
 		if err = check(tx); err != nil {
 			return err

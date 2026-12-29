@@ -500,8 +500,16 @@ func (s *Store) WithScopedCredential(ctx context.Context, id, scope string, use 
 	if err != nil || use == nil {
 		return ErrRestricted
 	}
-	return s.read(ctx, s.db, id, aadVersion, func(kind, actual string, value []byte) error {
-		if actual != scope || ctx.Err() != nil || kind == "managed_http" {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ErrRestricted
+	}
+	defer tx.Rollback()
+	if s.checkApproval(ctx, tx, id) != nil {
+		return ErrRestricted
+	}
+	return s.read(ctx, tx, id, aadVersion, func(kind, actual string, value []byte) error {
+		if actual != scope || ctx.Err() != nil || kind == "managed_http" || audit(ctx, tx, id, "scoped_authorized") != nil || tx.Commit() != nil || ctx.Err() != nil {
 			return ErrRestricted
 		}
 		return use(value)
