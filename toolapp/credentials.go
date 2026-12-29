@@ -48,3 +48,12 @@ func (p credentialProvider) FindRecipe(ctx context.Context, session, q, scope st
 
 var _ toolkit.HTTPOnlyProvider = credentialProvider{}
 var _ toolkit.RecipeFinder = credentialProvider{}
+
+func (p credentialProvider) WithScopedCredential(ctx context.Context, id, scope string, use func([]byte) error) error {
+	store, err := credentials.NewStore(p.homeDir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	return store.WithScopedCredential(ctx, id, scope, use)
+}

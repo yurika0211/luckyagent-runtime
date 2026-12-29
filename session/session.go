@@ -3,6 +3,7 @@ package session
 import (
 	"bufio"
 	"bytes"
+	crand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,7 +83,8 @@ type CompactTrace struct {
 
 // Session 代表一次对话会话
 type Session struct {
-	mu sync.RWMutex
+	credentialIncarnation string
+	mu                    sync.RWMutex
 	// saveMu serializes transcript mutations, persistence and deletion. Acquire
 	// it before loadMu or mu; callers already holding it use the *Locked helpers.
 	saveMu         sync.Mutex
@@ -2350,4 +2352,14 @@ func extractJSONCodeFence(md string) string {
 		return strings.TrimSpace(rest)
 	}
 	return strings.TrimSpace(rest[:end])
+}
+
+// CredentialIncarnation is deliberately absent from session serialization.
+func (s *Session) CredentialIncarnation() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.credentialIncarnation == "" {
+		s.credentialIncarnation = crand.Text()
+	}
+	return s.credentialIncarnation
 }

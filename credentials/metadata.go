@@ -2,8 +2,11 @@ package credentials
 
 import (
 	"context"
+	"github.com/yurika0211/luckyagent-runtime/internal/lexical"
 	"regexp"
+	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // PublicMatch deliberately excludes timestamps, HTTP destinations, authentication
@@ -18,14 +21,14 @@ type PublicMatch struct {
 	Purpose string `json:"purpose,omitempty"`
 }
 
-var metadataTerm = regexp.MustCompile(`^[\pL\pN][\pL\pN_.-]{1,63}$`)
+var metadataTerm = regexp.MustCompile(`^[\pL\pN][\pL\pN_. ，。？！、?,-]{1,119}$`)
 
-// MetadataQuery normalizes the exact scope and a single literal task keyword.
+// MetadataQuery normalizes the exact scope and a short task description.
 // Kind is a filter only. There is no list-all or wildcard operation.
 func MetadataQuery(query, scope, kind string) (string, string, error) {
 	q := strings.ToLower(strings.TrimSpace(query))
 	scope, err := NormalizeScope(scope)
-	if err != nil || !metadataTerm.MatchString(q) || !label.MatchString(scope) || (kind != "" && kind != "generic" && kind != "managed_http") {
+	if err != nil || strings.Contains(q, " or ") || strings.Contains(q, " and 1") || !metadataTerm.MatchString(q) || !label.MatchString(scope) || (kind != "" && kind != "generic" && kind != "managed_http") {
 		return "", "", ErrRestricted
 	}
 	return q, scope, nil
@@ -33,7 +36,7 @@ func MetadataQuery(query, scope, kind string) (string, string, error) {
 
 // FindMetadata is for a host-approved lookup on this store only. The host
 // must authorize this exact scope and filter for every call. No secret column
-// or vector engine is consulted, including on the legacy path.
+// is selected. Only opted-in service and purpose labels can be embedded.
 func (s *Store) FindMetadata(ctx context.Context, query, scope, kind string) ([]PublicMatch, error) {
 	q, scope, err := MetadataQuery(query, scope, kind)
 	if err != nil {
@@ -55,8 +58,7 @@ func (s *Store) FindMetadata(ctx context.Context, query, scope, kind string) ([]
  ((c.aad_version=1 AND c.kind='generic') OR
  (c.aad_version=2 AND c.kind='managed_http' AND r.state='active' AND (r.expires=0 OR r.expires>unixepoch()))))
  SELECT id,kind,scope,status,nickname,service,purpose FROM visible
- WHERE instr(lower(id),?)>0 OR instr(lower(nickname),?)>0 OR service=? OR purpose=?
- ORDER BY (lower(id)=? OR lower(nickname)=?) DESC,id LIMIT 3`, scope, kind, kind, q, q, q, q, q, q)
+ ORDER BY (lower(id)=? OR lower(nickname)=?) DESC,id LIMIT 513`, scope, kind, kind, q, q)
 	if err != nil {
 		return nil, err
 	}
@@ -78,6 +80,7 @@ func (s *Store) FindMetadata(ctx context.Context, query, scope, kind string) ([]
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
+	out = rankMetadata(ctx, q, out)
 	if len(out) == 0 {
 		if err = audit(ctx, tx, "", "metadata_miss"); err != nil {
 			return nil, err
@@ -92,4 +95,67 @@ func (s *Store) FindMetadata(ctx context.Context, query, scope, kind string) ([]
 		return nil, err
 	}
 	return out, nil
+}
+
+// Exact references outrank lexical matches. The vector lane only breaks
+// ties or supplies one high-confidence semantic result, never a catalog.
+func rankMetadata(ctx context.Context, q string, rows []PublicMatch) []PublicMatch {
+	terms := []string{}
+	for _, v := range lexical.Unique(lexical.Terms(q)) {
+		switch v {
+		case "the", "for", "to", "my", "please", "and", "use", "find", "credential", "credentials", "generic", "managed_http", "key", "token", "password", "secret":
+			continue
+		}
+		if utf8.RuneCountInString(v) >= 2 {
+			terms = append(terms, v)
+		}
+	}
+	corpus := map[string]string{}
+	var labels, refs []string
+	for _, m := range rows {
+		corpus[m.Ref] = strings.NewReplacer("-", " ", "_", " ").Replace(strings.Join([]string{m.Ref, m.Alias, m.Service, m.Purpose}, " "))
+		if m.Kind == "managed_http" && publicWord.MatchString(m.Service) && publicWord.MatchString(m.Purpose) {
+			labels = append(labels, m.Service+" "+m.Purpose)
+			refs = append(refs, m.Ref)
+		}
+	}
+	scores, maxScore := lexical.Scores(strings.Join(terms, " "), corpus)
+	safe := len(terms) > 0 && len(terms) <= 8
+	for _, word := range terms {
+		safe = safe && publicWord.MatchString(word)
+	}
+	best := ""
+	if rank, _ := ctx.Value(recipeRankerKey{}).(RecipeRanker); rank != nil && safe && len(labels) > 0 && len(labels) <= 128 {
+		if idx := rank(ctx, strings.Join(terms, " "), labels); idx >= 0 && idx < len(refs) {
+			best = refs[idx]
+		}
+	}
+	weights := map[string]float64{}
+	out := make([]PublicMatch, 0, len(rows))
+	for _, m := range rows {
+		text := strings.ToLower(corpus[m.Ref])
+		weight := 0.0
+		if strings.EqualFold(m.Ref, q) || strings.EqualFold(m.Alias, q) {
+			weight = 10
+		} else if strings.Contains(strings.ToLower(m.Ref), q) || strings.Contains(strings.ToLower(m.Alias), q) {
+			weight = 5
+		} else if maxScore > 0 && scores[m.Ref] > 0 {
+			// One shared Han character alone is insufficient evidence.
+			for _, term := range terms {
+				if strings.Contains(text, term) {
+					weight = scores[m.Ref] / maxScore
+					break
+				}
+			}
+		}
+		if best == m.Ref {
+			weight += 1.1
+		}
+		if weight > 0 {
+			out = append(out, m)
+			weights[m.Ref] = weight
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return weights[out[i].Ref] > weights[out[j].Ref] })
+	return out[:min(len(out), 3)]
 }
