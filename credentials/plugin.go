@@ -13,21 +13,58 @@ import (
 // PluginGrant is built from a digest-verified, enabled installation by the
 // host. It contains no secret and cannot specify a URL, headers or arguments.
 type PluginGrant struct {
-	revision   string
-	Name       string `json:"name"`
-	Version    string `json:"version"`
-	Digest     string `json:"digest"`
-	Installed  string `json:"installed_at"`
-	Scope      string `json:"scope"`
-	Service    string `json:"service"`
-	Purpose    string `json:"purpose"`
-	Field      string `json:"field"`
-	Permission string `json:"permission"`
+	revision, owner string
+	Trusted         bool   `json:"trusted"`
+	Name            string `json:"name"`
+	Version         string `json:"version"`
+	Digest          string `json:"digest"`
+	Installed       string `json:"installed_at"`
+	Scope           string `json:"scope"`
+	Service         string `json:"service"`
+	Purpose         string `json:"purpose"`
+	Field           string `json:"field"`
+	Permission      string `json:"permission"`
+}
+
+// ForPrincipal binds a trusted installation to the authenticated dispatch
+// identity. Neither the resulting key nor the revision is a manifest field.
+func (g PluginGrant) ForPrincipal(principal string) PluginGrant {
+	g.owner = ""
+	if principal != "" {
+		g.owner = ruleOwner(principal)
+	}
+	return g
+}
+func (g PluginGrant) slot() string { return g.owner + "/" + g.Name }
+func (g PluginGrant) document() string {
+	b, _ := json.Marshal(struct {
+		PluginGrant
+		State string `json:"state"`
+		Kind  string `json:"kind"`
+	}{g, "active", "managed_http"})
+	return string(b)
+}
+
+// PluginBindingState is separate from the credential's OAuth state. A stored
+// binding can be active yet unusable because the credential has been revoked.
+func (s *Store) PluginBindingState(ctx context.Context, g PluginGrant) (string, error) {
+	if g.owner == "" || g.Name == "" {
+		return "", ErrRestricted
+	}
+	var state string
+	err := s.db.QueryRowContext(ctx, "SELECT json_extract(grant_json,'$.state') FROM plugin_credentials WHERE plugin=?", g.slot()).Scan(&state)
+	if err == sql.ErrNoRows {
+		return "unbound", nil
+	}
+	if err != nil || (state != "active" && state != "revoked") {
+		return "", ErrRestricted
+	}
+	return state, nil
 }
 
 func (g PluginGrant) matches(e envelope) bool {
 	r := e.Recipe
-	if g.Name == "" || g.Version == "" || g.Digest == "" || g.Installed == "" || g.Scope != r.Scope || g.Service != r.Service || g.Purpose != r.Purpose || g.Permission != "http.read_status" {
+	if !g.Trusted || g.owner == "" || g.Name == "" || g.Version == "" || g.Digest == "" || g.Installed == "" || g.Scope != r.Scope || g.Service != r.Service || g.Purpose != r.Purpose || g.Permission != "http.read_status" {
 		return false
 	}
 	return g.Field == "access_token" && r.Auth == "bearer" || g.Field == "api_key" && r.Auth == "api_key"
@@ -45,13 +82,15 @@ func (s *Store) BindPlugin(ctx context.Context, g PluginGrant, id string) error 
 	if err != nil || e.State != "active" || !g.matches(e) {
 		return ErrRestricted
 	}
-	b, _ := json.Marshal(g)
+	b := g.document()
 	var nonce [16]byte
 	if _, err = rand.Read(nonce[:]); err != nil {
 		return ErrRestricted
 	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO plugin_credentials(plugin,id,grant_json,revision,stamp)
- SELECT ?,?,?,?,updated_at FROM credentials WHERE id=? AND scope=? AND aad_version=2`, g.Name, id, string(b), hex.EncodeToString(nonce[:]), id, g.Scope)
+ SELECT ?,?,?,?,updated_at FROM credentials WHERE id=? AND scope=? AND aad_version=2
+ ON CONFLICT(plugin) DO UPDATE SET id=excluded.id,grant_json=excluded.grant_json,revision=excluded.revision,stamp=excluded.stamp
+ WHERE json_extract(plugin_credentials.grant_json,'$.state')='revoked'`, g.slot(), id, b, hex.EncodeToString(nonce[:]), id, g.Scope)
 	if err != nil {
 		return ErrRestricted
 	}
@@ -64,13 +103,21 @@ func (s *Store) BindPlugin(ctx context.Context, g PluginGrant, id string) error 
 	return tx.Commit()
 }
 func (s *Store) UnbindPlugin(ctx context.Context, plugin string) error {
+	return s.UnbindPluginFor(ctx, plugin, "local-cli")
+}
+func (s *Store) UnbindPluginFor(ctx context.Context, plugin, principal string) error {
+	if principal == "" || plugin == "" {
+		return ErrRestricted
+	}
+	g := PluginGrant{Name: plugin}.ForPrincipal(principal)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	var id string
-	if err = tx.QueryRowContext(ctx, "DELETE FROM plugin_credentials WHERE plugin=? RETURNING id", plugin).Scan(&id); err != nil {
+	if err = tx.QueryRowContext(ctx, `UPDATE plugin_credentials SET grant_json=json_set(grant_json,'$.state','revoked')
+ WHERE plugin=? AND json_extract(grant_json,'$.state')='active' RETURNING id`, g.slot()).Scan(&id); err != nil {
 		return ErrRestricted
 	}
 	if err = audit(ctx, tx, id, "plugin_unbound"); err != nil {
@@ -80,10 +127,10 @@ func (s *Store) UnbindPlugin(ctx context.Context, plugin string) error {
 }
 
 func (s *Store) binding(ctx context.Context, db reader, g PluginGrant) (id, rev string, r Recipe, err error) {
-	b, _ := json.Marshal(g)
+	b := g.document()
 	var profile string
 	err = db.QueryRowContext(ctx, `SELECT c.id,p.revision,r.profile FROM plugin_credentials p JOIN credentials c ON p.id=c.id AND p.stamp=c.updated_at JOIN credential_recipes r ON r.id=c.id
- WHERE p.plugin=? AND p.grant_json=? AND c.aad_version=2 AND c.scope=? AND r.state IN ('active','backoff')`, g.Name, string(b), g.Scope).Scan(&id, &rev, &profile)
+ WHERE p.plugin=? AND p.grant_json=? AND c.aad_version=2 AND c.scope=? AND r.state IN ('active','backoff')`, g.slot(), b, g.Scope).Scan(&id, &rev, &profile)
 	if err != nil || (g.revision != "" && rev != g.revision) || json.Unmarshal([]byte(profile), &r) != nil || !r.valid() || !g.matches(envelope{Recipe: r}) {
 		err = ErrRestricted
 	}
@@ -105,15 +152,16 @@ func (s *Store) PinPlugin(ctx context.Context, g PluginGrant) (PluginGrant, erro
 	return g, nil
 }
 func (g PluginGrant) SameInstallation(other PluginGrant) bool {
-	g.revision = ""
-	other.revision = ""
+	g.revision, g.owner = "", ""
+	other.revision, other.owner = "", ""
 	return g == other
 }
 
 // PluginStatus performs exactly the confirmed recipe and returns only a
 // success bit. Do not expose upstream errors, headers, status text or bodies.
 func (s *Store) PluginStatus(ctx context.Context, g PluginGrant, verify func() bool) (bool, error) {
-	if g.revision == "" {
+	permit, ok := ctx.Value(approvalKey{}).(approvedAction)
+	if !ok || permit.action.Plugin == nil || *permit.action.Plugin != g || g.revision == "" {
 		return false, ErrRestricted
 	}
 	return s.pluginStatus(ctx, g, verify, restrictedTransport())
@@ -162,6 +210,8 @@ func (s *Store) pluginStatus(parent context.Context, g PluginGrant, verify func(
 		} else {
 			req.Header.Set("X-API-Key", string(secret))
 		}
+		defer req.Header.Del("Authorization")
+		defer req.Header.Del("X-API-Key")
 		resp, err := client.Do(req)
 		if err != nil {
 			return ErrRestricted

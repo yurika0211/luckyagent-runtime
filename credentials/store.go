@@ -182,8 +182,21 @@ func (s *Store) write(ctx context.Context, db executor, id, kind, scope string, 
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
+	// OAuth transitions are update-only. Never upsert an envelope if the
+	// approved version changed or a concurrent revocation removed the row.
+	if before, ok := ctx.Value(expectedGeneration{}).(string); ok {
+		result, err := db.ExecContext(ctx, `UPDATE credentials SET ciphertext=?,nonce=?,wrapped_dek=?,wrap_nonce=?,updated_at=?
+ WHERE id=? AND updated_at=? AND key_id=? AND kind=? AND scope=? AND aad_version=?`, ciphertext, nonce, wrappedDEK, wrapNonce, now, id, before, s.active, kind, scope, version)
+		if err != nil {
+			return ErrRestricted
+		}
+		if n, e := result.RowsAffected(); e != nil || n != 1 {
+			return ErrRestricted
+		}
+		return nil
+	}
 	result, err := db.ExecContext(ctx, `
-		INSERT INTO credentials
+  INSERT INTO credentials
 			(id, kind, scope, ciphertext, nonce, wrapped_dek, wrap_nonce, key_id, aad_version, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
@@ -519,3 +532,4 @@ func (s *Store) WithScopedCredential(ctx context.Context, id, scope string, use 
 }
 
 type createOnly struct{}
+type expectedGeneration struct{}

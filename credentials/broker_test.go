@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 type mockKeys struct {
@@ -112,7 +114,7 @@ func TestBrokerPluginLifecycle(t *testing.T) {
 	if err := s.ImportHTTP(ctx, "agenda", []byte(sample)); err != nil {
 		t.Fatal(err)
 	}
-	g := PluginGrant{Name: "demo", Version: "1.0.0", Digest: "fixed", Installed: "first", Service: "calendar", Scope: "work", Purpose: "events", Field: "access_token", Permission: "http.read_status"}
+	g := PluginGrant{Trusted: true, Name: "demo", Version: "1.0.0", Digest: "fixed", Installed: "first", Service: "calendar", Scope: "work", Purpose: "events", Field: "access_token", Permission: "http.read_status"}.ForPrincipal("local-cli")
 	f := &brokerFake{}
 	check := func(grant PluginGrant, trust bool, want bool) {
 		t.Helper()
@@ -230,4 +232,139 @@ func TestDispatchAuthorization(t *testing.T) {
 		t.Fatal("replacement")
 	}
 	use(false, false)
+}
+
+func TestBindingOwnerAndState(t *testing.T) {
+	dir := t.TempDir()
+	s := fixture(t, dir)
+	ctx := context.Background()
+	if s.ImportHTTP(ctx, "agenda", []byte(sample)) != nil {
+		t.Fatal("profile")
+	}
+	g := PluginGrant{Trusted: true, Name: "demo", Version: "1", Installed: "first", Digest: "snapshot", Permission: "http.read_status", Field: "access_token", Service: "calendar", Purpose: "events", Scope: "work"}
+	alice := g.ForPrincipal("alice")
+	bob := g.ForPrincipal("bob")
+	if s.BindPlugin(ctx, g, "agenda") == nil || s.BindPlugin(ctx, alice, "missing") == nil || s.BindPlugin(ctx, alice, "agenda") != nil {
+		t.Fatal("binding")
+	}
+	if s.PluginBound(ctx, bob) || s.UnbindPluginFor(ctx, "demo", "bob") == nil {
+		t.Fatal("cross-principal slot")
+	}
+	if status, _ := s.PluginBindingState(ctx, bob); status != "unbound" {
+		t.Fatal("foreign state")
+	}
+	pinned, err := s.PinPlugin(ctx, alice)
+	if err != nil {
+		t.Fatal("pin")
+	}
+	a := Action{Principal: "alice", Session: "instance", Credential: "agenda", Scope: "work", Operation: "http.read_status", Plugin: &pinned, Caller: "cli/demo", Parameters: map[string]any{"scope": "work"}}
+	if s.Remember(ctx, a, "allow_session") != nil {
+		t.Fatal("grant")
+	}
+	for _, change := range []func(*Action){
+		func(a *Action) { a.Principal = "bob" }, func(a *Action) { a.Operation = "write" }, func(a *Action) { a.Credential = "other" }, func(a *Action) { a.Parameters = map[string]any{"scope": "work", "id": "agenda"} },
+	} {
+		bad := a
+		change(&bad)
+		if s.Remember(ctx, bad, "allow_always") == nil {
+			t.Fatal("broadened grant")
+		}
+	}
+	if s.BindPlugin(ctx, bob, "agenda") != nil || s.UnbindPluginFor(ctx, "demo", "alice") != nil {
+		t.Fatal("independent owners")
+	}
+	s = fixture(t, dir)
+	if state, err := s.PluginBindingState(ctx, alice); err != nil || state != "revoked" || s.PluginBound(ctx, alice) || !s.PluginBound(ctx, bob) {
+		t.Fatal("revocation not independent")
+	}
+	if s.BindPlugin(ctx, alice, "agenda") != nil {
+		t.Fatal("rebind")
+	}
+	if ok, _ := s.RuleDecision(ctx, a); ok {
+		t.Fatal("stale grant")
+	}
+	if s.RevokeHTTP(ctx, "agenda") != nil {
+		t.Fatal("revoke profile")
+	}
+	if state, _ := s.PluginBindingState(ctx, bob); state != "active" || s.PluginBound(ctx, bob) || s.PluginBound(ctx, alice) {
+		t.Fatal("credential and binding state conflated")
+	}
+}
+
+func TestRotationCannotResurrectRevokedCredential(t *testing.T) {
+	dir := t.TempDir()
+	s, other := fixture(t, dir), fixture(t, dir)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	if s.ImportHTTP(ctx, "workkey", []byte(sample)) != nil {
+		t.Fatal("setup")
+	}
+	var previous string
+	if err := s.db.QueryRow("SELECT updated_at FROM credentials WHERE id='workkey'").Scan(&previous); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return
+		}
+		io.WriteString(w, `{"token_type":"Bearer","access_token":"NEW_PRIVATE","refresh_token":"ROTATED_PRIVATE","expires_in":900}`)
+	}))
+	defer server.Close()
+	done := make(chan error, 2)
+	go func() { done <- call(ctx, s, server.URL, "work") }()
+	select {
+	case <-ctx.Done():
+		t.Fatal("timeout")
+	case <-started:
+	}
+	go func() { done <- other.RevokeHTTP(ctx, "workkey") }()
+	close(release)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.write(context.WithValue(ctx, expectedGeneration{}, previous), s.db, "workkey", "managed_http", "work", []byte(sample), managedVersion); err == nil {
+		t.Fatal("stale write succeeded")
+	}
+	if err := call(ctx, s, server.URL, "work"); !errors.Is(err, ErrRevoked) {
+		t.Fatal("revoked grant revived")
+	}
+}
+
+func TestCanceledPluginRefreshDoesNotDispatch(t *testing.T) {
+	s := fixture(t, t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := PluginGrant{Trusted: true, Name: "demo", Version: "1", Installed: "first", Digest: "snapshot", Permission: "http.read_status", Field: "access_token", Service: "calendar", Purpose: "events", Scope: "work"}.ForPrincipal("alice")
+	if s.ImportHTTP(ctx, "agenda", []byte(sample)) != nil || s.BindPlugin(ctx, g, "agenda") != nil {
+		t.Fatal("setup")
+	}
+	transport := cancelRefresh{cancel: cancel}
+	if _, err := s.pluginStatus(ctx, g, func() bool { return true }, &transport); err == nil || transport.dispatched {
+		t.Fatal("cancelled refresh dispatched")
+	}
+	f := &brokerFake{}
+	if ok, err := s.pluginStatus(context.Background(), g, func() bool { return true }, f); err != nil || !ok || f.refresh != 1 {
+		t.Fatal("cancellation damaged original")
+	}
+}
+
+type cancelRefresh struct {
+	cancel     context.CancelFunc
+	dispatched bool
+}
+
+func (f *cancelRefresh) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host == "auth.example.com" {
+		f.cancel()
+		return nil, context.Canceled
+	}
+	f.dispatched = true
+	return nil, ErrRestricted
 }

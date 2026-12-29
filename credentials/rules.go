@@ -33,11 +33,14 @@ func (s *Store) action(ctx context.Context, tx *sql.Tx, a Action) (string, strin
 	}
 	rev := ""
 	if a.Plugin != nil {
-		if a.Plugin.revision == "" || a.Plugin.Scope != a.Scope {
+		if a.Plugin.owner != ruleOwner(a.Principal) || !a.Plugin.Trusted || a.Operation != a.Plugin.Permission || len(a.Parameters) != 1 || a.Parameters["scope"] != a.Scope || a.Plugin.revision == "" || a.Plugin.Scope != a.Scope {
 			return "", "", "", ErrRestricted
 		}
 		id, r, _, err := s.binding(ctx, tx, *a.Plugin)
 		if err != nil {
+			return "", "", "", ErrRestricted
+		}
+		if a.Credential != "" && a.Credential != id {
 			return "", "", "", ErrRestricted
 		}
 		a.Credential = id

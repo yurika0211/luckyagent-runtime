@@ -138,12 +138,15 @@ func (s *Store) save(ctx context.Context, tx *sql.Tx, id string, e envelope, eve
 	defer zero(data)
 	r := e.Recipe
 	var previous string
-	if event == "import" || event == "revoked" || event == "reauthorize" {
-		if _, err = tx.ExecContext(ctx, "DELETE FROM plugin_credentials WHERE id=?", id); err != nil {
+	if event == "import" {
+		if _, err = tx.ExecContext(ctx, `UPDATE plugin_credentials SET grant_json=json_set(grant_json,'$.state','revoked') WHERE id=?`, id); err != nil {
 			return err
 		}
 	} else if err = tx.QueryRowContext(ctx, "SELECT updated_at FROM credentials WHERE id=?", id).Scan(&previous); err != nil {
 		return err
+	}
+	if previous != "" {
+		ctx = context.WithValue(ctx, expectedGeneration{}, previous)
 	}
 	if err = s.write(ctx, tx, id, "managed_http", r.Scope, data, managedVersion); err != nil {
 		return err
