@@ -128,6 +128,14 @@ func TestBrokerPluginLifecycle(t *testing.T) {
 	if s.BindPlugin(ctx, g, "agenda") != nil || s.BindPlugin(ctx, other, "agenda") != nil || s.BindPlugin(ctx, g, "agenda") == nil {
 		t.Fatal("binding")
 	}
+	pinned, err := s.PinPlugin(ctx, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.UnbindPlugin(ctx, g.Name) != nil || s.BindPlugin(ctx, g, "agenda") != nil {
+		t.Fatal("rebind")
+	}
+	check(pinned, true, false)
 	check(g, false, false)
 	for _, mutate := range []func(*PluginGrant){func(g *PluginGrant) { g.Scope = "default" }, func(g *PluginGrant) { g.Version = "2" }, func(g *PluginGrant) { g.Digest = "tamper" }, func(g *PluginGrant) { g.Field = "refresh_token" }, func(g *PluginGrant) { g.Installed = "new" }} {
 		bad := g

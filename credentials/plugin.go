@@ -13,6 +13,7 @@ import (
 // PluginGrant is built from a digest-verified, enabled installation by the
 // host. It contains no secret and cannot specify a URL, headers or arguments.
 type PluginGrant struct {
+	revision   string
 	Name       string `json:"name"`
 	Version    string `json:"version"`
 	Digest     string `json:"digest"`
@@ -83,7 +84,7 @@ func (s *Store) binding(ctx context.Context, db reader, g PluginGrant) (id, rev 
 	var profile string
 	err = db.QueryRowContext(ctx, `SELECT c.id,p.revision,r.profile FROM plugin_credentials p JOIN credentials c ON p.id=c.id AND p.stamp=c.updated_at JOIN credential_recipes r ON r.id=c.id
  WHERE p.plugin=? AND p.grant_json=? AND c.aad_version=2 AND c.scope=? AND r.state IN ('active','backoff')`, g.Name, string(b), g.Scope).Scan(&id, &rev, &profile)
-	if err != nil || json.Unmarshal([]byte(profile), &r) != nil || !r.valid() || !g.matches(envelope{Recipe: r}) {
+	if err != nil || (g.revision != "" && rev != g.revision) || json.Unmarshal([]byte(profile), &r) != nil || !r.valid() || !g.matches(envelope{Recipe: r}) {
 		err = ErrRestricted
 	}
 	return
@@ -93,9 +94,28 @@ func (s *Store) PluginBound(ctx context.Context, g PluginGrant) bool {
 	return err == nil
 }
 
+// PinPlugin fixes the binding before the host asks for per-call approval.
+// A revoke followed by rebind cannot inherit the pending approval.
+func (s *Store) PinPlugin(ctx context.Context, g PluginGrant) (PluginGrant, error) {
+	_, rev, _, err := s.binding(ctx, s.db, g)
+	if err != nil {
+		return PluginGrant{}, ErrRestricted
+	}
+	g.revision = rev
+	return g, nil
+}
+func (g PluginGrant) SameInstallation(other PluginGrant) bool {
+	g.revision = ""
+	other.revision = ""
+	return g == other
+}
+
 // PluginStatus performs exactly the confirmed recipe and returns only a
 // success bit. Do not expose upstream errors, headers, status text or bodies.
 func (s *Store) PluginStatus(ctx context.Context, g PluginGrant, verify func() bool) (bool, error) {
+	if g.revision == "" {
+		return false, ErrRestricted
+	}
 	return s.pluginStatus(ctx, g, verify, restrictedTransport())
 }
 func (s *Store) pluginStatus(parent context.Context, g PluginGrant, verify func() bool, transport http.RoundTripper) (bool, error) {
