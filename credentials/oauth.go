@@ -135,13 +135,16 @@ func (s *Store) revoke(ctx context.Context, id string, remote http.RoundTripper)
 func (s *Store) WithHTTP(ctx context.Context, id string, req *http.Request, client *http.Client, auth, scope string, use func([]byte) error) error {
 	return s.withHTTP(ctx, id, req, client, auth, scope, restrictedTransport(), use)
 }
-func (s *Store) withHTTP(ctx context.Context, id string, req *http.Request, client *http.Client, auth, scope string, transport http.RoundTripper, use func([]byte) error) error {
+func (s *Store) withHTTP(ctx context.Context, id string, req *http.Request, client *http.Client, auth, scope string, transport http.RoundTripper, use func([]byte) error, checks ...func(*sql.Tx) error) error {
 	var version int
 	if err := s.db.QueryRowContext(ctx, "SELECT aad_version FROM credentials WHERE id=?", id).Scan(&version); err != nil {
 		return ErrRestricted
 	}
 	if version == aadVersion {
-		return s.WithCredential(ctx, id, use)
+		if len(checks) > 0 {
+			return ErrRestricted
+		}
+		return s.WithScopedCredential(ctx, id, scope, use)
 	}
 	// BEGIN IMMEDIATE serializes rotation across distinct stores and processes.
 	// Commit before handing only the access token to the single HTTP operation.
@@ -150,6 +153,11 @@ func (s *Store) withHTTP(ctx context.Context, id string, req *http.Request, clie
 		return err
 	}
 	defer tx.Rollback()
+	for _, check := range checks {
+		if err = check(tx); err != nil {
+			return err
+		}
+	}
 	e, err := s.loadManaged(ctx, tx, id)
 	if err != nil {
 		return err

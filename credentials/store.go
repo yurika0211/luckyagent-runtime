@@ -42,14 +42,27 @@ type Metadata struct {
 // kept outside SQLite so a database copy does not contain everything needed to
 // decrypt its records.
 type Store struct {
-	db  *sql.DB
-	kek []byte
+	db       *sql.DB
+	kek      []byte
+	active   string
+	services map[string]KeyService
 }
 
 // NewStore opens the credential vault below the LuckyAgent home directory.
 // It creates the runtime directory with owner-only permissions and generates
 // a local KEK on first use.
 func NewStore(homeDir string) (*Store, error) {
+	path, err := filepath.Abs(strings.TrimSpace(homeDir))
+	if err != nil {
+		return nil, err
+	}
+	if entry, ok := configured.Load(path); ok {
+		keys := entry.(keyConfig)
+		return NewStoreWithKeys(homeDir, keys.active, keys.services)
+	}
+	return openStore(homeDir)
+}
+func openStore(homeDir string) (*Store, error) {
 	homeDir = strings.TrimSpace(homeDir)
 	if homeDir == "" {
 		return nil, fmt.Errorf("credential home directory is required")
@@ -90,7 +103,7 @@ func NewStore(homeDir string) (*Store, error) {
 		zero(kek)
 		return nil, err
 	}
-	return &Store{db: db, kek: kek}, nil
+	return &Store{db: db, kek: kek, active: keyID}, nil
 }
 
 // Close closes the database and clears the in-memory KEK as a best effort.
@@ -163,13 +176,13 @@ func (s *Store) write(ctx context.Context, db executor, id, kind, scope string, 
 	if err != nil {
 		return fmt.Errorf("encrypt credential: %w", err)
 	}
-	wrappedDEK, wrapNonce, err := seal(s.kek, dek, wrapAssociatedData(aad))
+	wrappedDEK, wrapNonce, err := s.wrap(ctx, s.active, dek, wrapAssociatedData(aad))
 	if err != nil {
 		return fmt.Errorf("wrap credential key: %w", err)
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err = db.ExecContext(ctx, `
+	result, err := db.ExecContext(ctx, `
 		INSERT INTO credentials
 			(id, kind, scope, ciphertext, nonce, wrapped_dek, wrap_nonce, key_id, aad_version, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -182,10 +195,13 @@ func (s *Store) write(ctx context.Context, db executor, id, kind, scope string, 
 			wrap_nonce = excluded.wrap_nonce,
 			key_id = excluded.key_id,
 			aad_version = excluded.aad_version,
-			updated_at = excluded.updated_at`,
-		id, kind, scope, ciphertext, nonce, wrappedDEK, wrapNonce, keyID, version, now, now)
+			updated_at = excluded.updated_at WHERE NOT ? AND credentials.key_id=excluded.key_id`,
+		id, kind, scope, ciphertext, nonce, wrappedDEK, wrapNonce, s.active, version, now, now, ctx.Value(createOnly{}) != nil)
 	if err != nil {
 		return fmt.Errorf("save credential: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return ErrRestricted
 	}
 	return nil
 }
@@ -230,15 +246,12 @@ func (s *Store) read(ctx context.Context, db reader, id string, want int, fn fun
 	if err != nil {
 		return fmt.Errorf("load credential: %w", err)
 	}
-	if keyID != keyIDForStore() {
-		return fmt.Errorf("credential %q uses unsupported key %q", id, keyID)
-	}
 	if version != want {
 		return fmt.Errorf("credential %q uses unsupported AAD version %d", id, version)
 	}
 
 	aad := associatedData(id, kind, scope, version)
-	dek, err := open(s.kek, wrappedDEK, wrapNonce, wrapAssociatedData(aad))
+	dek, err := s.unwrap(ctx, keyID, wrappedDEK, wrapNonce, wrapAssociatedData(aad))
 	if err != nil {
 		return fmt.Errorf("unwrap credential key: %w", err)
 	}
@@ -334,6 +347,9 @@ func initSchema(db *sql.DB) error {
  CREATE INDEX IF NOT EXISTS credential_service ON credential_recipes(service);
  CREATE TRIGGER IF NOT EXISTS credential_replaced AFTER UPDATE ON credentials
  BEGIN DELETE FROM credential_recipes WHERE id=OLD.id; END;
+ CREATE TABLE IF NOT EXISTS plugin_credentials (
+ plugin TEXT PRIMARY KEY,id TEXT NOT NULL REFERENCES credentials(id) ON DELETE CASCADE,
+ grant_json TEXT NOT NULL, revision TEXT NOT NULL,stamp TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS credential_events (at INTEGER NOT NULL,id TEXT NOT NULL,event TEXT NOT NULL);`)
 	if err != nil {
 		return fmt.Errorf("initialize credential database: %w", err)
@@ -460,8 +476,6 @@ func ensureContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-func keyIDForStore() string { return keyID }
-
 func zero(value []byte) {
 	for i := range value {
 		value[i] = 0
@@ -472,3 +486,20 @@ var ValidateID = contract.ValidateID
 var ValidateKind = contract.ValidateKind
 var NormalizeScope = contract.NormalizeScope
 var normalizeScope = contract.NormalizeScope
+
+// WithScopedCredential is the tool-only path for legacy records. The scope
+// is checked in the same authenticated record that supplies the callback.
+func (s *Store) WithScopedCredential(ctx context.Context, id, scope string, use func([]byte) error) error {
+	scope, err := NormalizeScope(scope)
+	if err != nil || use == nil {
+		return ErrRestricted
+	}
+	return s.read(ctx, s.db, id, aadVersion, func(kind, actual string, value []byte) error {
+		if actual != scope || ctx.Err() != nil || kind == "managed_http" {
+			return ErrRestricted
+		}
+		return use(value)
+	})
+}
+
+type createOnly struct{}

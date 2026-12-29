@@ -20,6 +20,7 @@ const effectiveState = "CASE WHEN state='active' AND expires!=0 AND expires<=uni
 // PutConfirmed is the masked user input boundary. Ordinary kinds retain the
 // legacy storage format and never opt in to cross-session disclosure.
 func (s *Store) PutConfirmed(ctx context.Context, id, kind, scope string, b []byte) error {
+	ctx = context.WithValue(ensureContext(ctx), createOnly{}, true)
 	if strings.TrimSpace(kind) != "managed_http" {
 		return s.PutBytes(ctx, id, kind, scope, b)
 	}
@@ -136,8 +137,21 @@ func (s *Store) save(ctx context.Context, tx *sql.Tx, id string, e envelope, eve
 	}
 	defer zero(data)
 	r := e.Recipe
+	var previous string
+	if event == "import" || event == "revoked" || event == "reauthorize" {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM plugin_credentials WHERE id=?", id); err != nil {
+			return err
+		}
+	} else if err = tx.QueryRowContext(ctx, "SELECT updated_at FROM credentials WHERE id=?", id).Scan(&previous); err != nil {
+		return err
+	}
 	if err = s.write(ctx, tx, id, "managed_http", r.Scope, data, managedVersion); err != nil {
 		return err
+	}
+	if previous != "" {
+		if _, err = tx.ExecContext(ctx, "UPDATE plugin_credentials SET stamp=(SELECT updated_at FROM credentials WHERE id=?) WHERE id=? AND stamp=?", id, id, previous); err != nil {
+			return err
+		}
 	}
 	profile, _ := json.Marshal(r)
 	var expires int64
