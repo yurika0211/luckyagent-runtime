@@ -40,6 +40,10 @@ func (s *Store) action(ctx context.Context, tx *sql.Tx, a Action) (string, strin
 			if TencentMapArguments(a.Operation, a.Parameters) != nil {
 				return "", "", "", ErrRestricted
 			}
+		} else if a.Plugin.IsNetEaseMail() {
+			if NetEaseMailArguments(a.Operation, a.Parameters) != nil {
+				return "", "", "", ErrRestricted
+			}
 		} else if a.Operation != a.Plugin.Permission || len(a.Parameters) != 1 || a.Parameters["scope"] != a.Scope {
 			return "", "", "", ErrRestricted
 		}
@@ -54,7 +58,7 @@ func (s *Store) action(ctx context.Context, tx *sql.Tx, a Action) (string, strin
 		rev = r
 	}
 	var stamp string
-	if tx.QueryRowContext(ctx, `SELECT updated_at FROM credentials c WHERE id=? AND scope=? AND (aad_version=1 OR EXISTS (SELECT 1 FROM credential_recipes r WHERE r.id=c.id AND r.state IN ('active','backoff')))`, a.Credential, a.Scope).Scan(&stamp) != nil {
+	if tx.QueryRowContext(ctx, `SELECT updated_at FROM credentials c WHERE id=? AND scope=? AND (c.kind<>'managed_mail' OR ?) AND (aad_version=1 OR EXISTS (SELECT 1 FROM credential_recipes r WHERE r.id=c.id AND r.state IN ('active','backoff')))`, a.Credential, a.Scope, a.Plugin != nil && a.Plugin.IsNetEaseMail()).Scan(&stamp) != nil {
 		return "", "", "", ErrRestricted
 	}
 	if a.generation != "" && a.generation != stamp {

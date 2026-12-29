@@ -134,6 +134,9 @@ func (s *Store) put(ctx context.Context, id, kind, scope string, value []byte) e
 	if s == nil {
 		return errors.New("credential store is closed")
 	}
+	if strings.TrimSpace(kind) == NetEaseMailKind {
+		return ErrRestricted
+	}
 	return s.write(ctx, s.db, id, kind, scope, value, aadVersion)
 }
 
@@ -238,7 +241,12 @@ func (s *Store) WithCredential(ctx context.Context, id string, fn func([]byte) e
 		return err
 	}
 
-	return s.read(ctx, s.db, id, aadVersion, func(_, _ string, b []byte) error { return fn(b) })
+	return s.read(ctx, s.db, id, aadVersion, func(kind, _ string, b []byte) error {
+		if kind == NetEaseMailKind {
+			return ErrRestricted
+		}
+		return fn(b)
+	})
 }
 
 type reader interface {
@@ -524,7 +532,7 @@ func (s *Store) WithScopedCredential(ctx context.Context, id, scope string, use 
 		return ErrRestricted
 	}
 	return s.read(ctx, tx, id, aadVersion, func(kind, actual string, value []byte) error {
-		if actual != scope || ctx.Err() != nil || kind == "managed_http" || audit(ctx, tx, id, "scoped_authorized") != nil || tx.Commit() != nil || ctx.Err() != nil {
+		if actual != scope || ctx.Err() != nil || (kind == "managed_http" || kind == NetEaseMailKind) || audit(ctx, tx, id, "scoped_authorized") != nil || tx.Commit() != nil || ctx.Err() != nil {
 			return ErrRestricted
 		}
 		return use(value)
