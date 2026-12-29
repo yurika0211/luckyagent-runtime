@@ -64,10 +64,14 @@ func (s *Store) PluginBindingState(ctx context.Context, g PluginGrant) (string, 
 
 func (g PluginGrant) matches(e envelope) bool {
 	r := e.Recipe
-	if !g.Trusted || g.owner == "" || g.Name == "" || g.Version == "" || g.Digest == "" || g.Installed == "" || g.Scope != r.Scope || g.Service != r.Service || g.Purpose != r.Purpose || g.Permission != "http.read_status" {
+	if !g.Trusted || g.owner == "" || g.Name == "" || g.Version == "" || g.Digest == "" || g.Installed == "" || g.Scope != r.Scope || g.Service != r.Service || g.Purpose != r.Purpose {
 		return false
 	}
-	return g.Field == "access_token" && r.Auth == "bearer" || g.Field == "api_key" && r.Auth == "api_key"
+	if g.IsTencentMap() {
+		return r == tencentMapRecipe() && e.OAuth == nil
+	}
+	return g.Permission == "http.read_status" &&
+		(g.Field == "access_token" && r.Auth == "bearer" || g.Field == "api_key" && r.Auth == "api_key")
 }
 
 // BindPlugin is a management operation. An existing grant must be explicitly
@@ -161,7 +165,7 @@ func (g PluginGrant) SameInstallation(other PluginGrant) bool {
 // success bit. Do not expose upstream errors, headers, status text or bodies.
 func (s *Store) PluginStatus(ctx context.Context, g PluginGrant, verify func() bool) (bool, error) {
 	permit, ok := ctx.Value(approvalKey{}).(approvedAction)
-	if !ok || permit.action.Plugin == nil || *permit.action.Plugin != g || g.revision == "" {
+	if !ok || g.Permission != "http.read_status" || permit.action.Plugin == nil || *permit.action.Plugin != g || g.revision == "" {
 		return false, ErrRestricted
 	}
 	return s.pluginStatus(ctx, g, verify, restrictedTransport())
