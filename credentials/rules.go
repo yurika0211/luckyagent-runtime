@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"time"
 )
 
@@ -36,7 +37,11 @@ func (s *Store) action(ctx context.Context, tx *sql.Tx, a Action) (string, strin
 		if a.Plugin.owner != ruleOwner(a.Principal) || !a.Plugin.Trusted || a.Plugin.revision == "" || a.Plugin.Scope != a.Scope {
 			return "", "", "", ErrRestricted
 		}
-		if a.Plugin.IsTencentMap() {
+		if a.Plugin.IsGoogleOAuth() {
+			if GoogleArguments(*a.Plugin, a.Operation, a.Parameters) != nil {
+				return "", "", "", ErrRestricted
+			}
+		} else if a.Plugin.IsTencentMap() {
 			if TencentMapArguments(a.Operation, a.Parameters) != nil {
 				return "", "", "", ErrRestricted
 			}
@@ -206,6 +211,13 @@ type approvedAction struct {
 }
 
 func WithApprovedAction(ctx context.Context, action Action, saved bool, live func() bool) context.Context {
+	if action.Plugin != nil && action.Plugin.IsGoogleOAuth() {
+		// The Google argument schema is flat. Freeze it even when the caller
+		// reuses its dispatch map for the one-shot approval.
+		grant := *action.Plugin
+		action.Plugin = &grant
+		action.Parameters = maps.Clone(action.Parameters)
+	}
 	return context.WithValue(ctx, approvalKey{}, approvedAction{action, saved, live})
 }
 func (s *Store) checkApproval(ctx context.Context, tx *sql.Tx, id string) error {

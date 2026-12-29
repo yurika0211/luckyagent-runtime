@@ -94,6 +94,9 @@ func (e envelope) valid(id string) bool {
 	}
 	public, _ := json.Marshal(r)
 	leaks := func(v string) bool { return v != "" && (bytes.Contains(public, []byte(v)) || strings.Contains(id, v)) }
+	if r.Auth == googleAuth {
+		return e.validGoogle(leaks)
+	}
 	if e.OAuth == nil {
 		return validToken(e.Value) && !leaks(e.Value)
 	}
@@ -101,6 +104,9 @@ func (e envelope) valid(id string) bool {
 	return g.validProvider() && g.TokenType == "Bearer" && r.Auth == "bearer" && e.Value == "" && validToken(g.Access) && !leaks(g.Access) && (g.Refresh == "" || validToken(g.Refresh) && !leaks(g.Refresh)) && !g.Expires.IsZero()
 }
 func (r Recipe) valid() bool {
+	if r.Auth == googleAuth {
+		return r == googleRecipe(r.Service)
+	}
 	if r.Auth == tencentMapAuth {
 		return r == tencentMapRecipe()
 	}
@@ -126,7 +132,7 @@ func (s *Store) ImportHTTP(ctx context.Context, id string, b []byte) error {
 	var e envelope
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
-	if len(b) > 65536 || dec.Decode(&e) != nil || dec.Decode(new(any)) != io.EOF || !e.valid(id) || e.Recipe.Auth == tencentMapAuth || e.State != "" || e.Failures != 0 || !e.Retry.IsZero() {
+	if len(b) > 65536 || dec.Decode(&e) != nil || dec.Decode(new(any)) != io.EOF || !e.valid(id) || e.Recipe.Auth == googleAuth || e.Recipe.Auth == tencentMapAuth || e.State != "" || e.Failures != 0 || !e.Retry.IsZero() {
 		return ErrProfile
 	}
 	e.State = "active"
@@ -168,7 +174,7 @@ func (s *Store) save(ctx context.Context, tx *sql.Tx, id string, e envelope, eve
 	}
 	profile, _ := json.Marshal(r)
 	var expires int64
-	if e.OAuth != nil {
+	if e.OAuth != nil && !e.OAuth.Expires.IsZero() {
 		expires = e.OAuth.Expires.Unix()
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO credential_recipes VALUES(?,?,?,?,?,?)", id, strings.ToLower(r.Service), strings.ToLower(r.Purpose), string(profile), e.State, expires); err != nil {
@@ -219,7 +225,9 @@ func (s *Store) FindRecipe(ctx context.Context, session, q, scope string) (strin
 			field = "X-API-Key"
 		}
 		item := map[string]string{"credential_ref": id, "name": r.Alias, "description": r.Purpose, "service": r.Service, "credential_scope": r.Scope, "auth_type": r.Auth, "state": state}
-		if r.Auth == tencentMapAuth {
+		if r.Auth == googleAuth {
+			item["field"] = "仅限 Google 宿主只读代理"
+		} else if r.Auth == tencentMapAuth {
 			item["operation"] = TencentMapStatus
 			item["field"] = "仅限腾讯地图宿主代理"
 		} else {
@@ -242,5 +250,5 @@ func (s *Store) FindRecipe(ctx context.Context, session, q, scope string) (strin
 }
 
 func (r Recipe) allows(req *http.Request, auth string) bool {
-	return r.Auth != tencentMapAuth && req != nil && req.URL != nil && req.Method == r.Method && req.URL.String() == "https://"+r.Host+r.Path && auth == r.Auth && (req.Host == "" || req.Host == r.Host) && req.ContentLength == 0
+	return r.Auth != googleAuth && r.Auth != tencentMapAuth && req != nil && req.URL != nil && req.Method == r.Method && req.URL.String() == "https://"+r.Host+r.Path && auth == r.Auth && (req.Host == "" || req.Host == r.Host) && req.ContentLength == 0
 }
