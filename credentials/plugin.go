@@ -73,6 +73,9 @@ func (g PluginGrant) matches(e envelope) bool {
 	if !g.Trusted || g.owner == "" || g.Name == "" || g.Version == "" || g.Digest == "" || g.Installed == "" || g.Scope != r.Scope || g.Service != r.Service || g.Purpose != r.Purpose {
 		return false
 	}
+	if g.IsGoogleOAuth() {
+		return r == googleRecipe(g.Name)
+	}
 	if g.IsTencentMap() {
 		return r == tencentMapRecipe() && e.OAuth == nil
 	}
