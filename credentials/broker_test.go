@@ -212,8 +212,14 @@ func TestDispatchAuthorization(t *testing.T) {
 		}
 	}
 	use(true, true)
-	list, err := s.Rules(ctx)
-	if err != nil || len(list) != 1 || s.RevokeRule(ctx, list[0].ID) != nil {
+	list, err := s.RulesFor(ctx, a.Principal)
+	if err != nil || len(list) != 1 {
+		t.Fatal("owner scope")
+	}
+	if rows, e := s.RulesFor(ctx, "foreign"); e != nil || len(rows) > 0 || s.RevokeRuleFor(ctx, list[0].ID, "foreign") == nil {
+		t.Fatal("cross-owner rules")
+	}
+	if s.RevokeRuleFor(ctx, list[0].ID, a.Principal) != nil {
 		t.Fatal("revoke")
 	}
 	use(true, false)

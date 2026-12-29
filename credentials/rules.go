@@ -44,7 +44,7 @@ func (s *Store) action(ctx context.Context, tx *sql.Tx, a Action) (string, strin
 		rev = r
 	}
 	var stamp string
-	if tx.QueryRowContext(ctx, `SELECT updated_at FROM credentials c WHERE id=? AND scope=? AND (aad_version=1 OR EXISTS (SELECT 1 FROM credential_recipes r WHERE r.id=c.id AND r.state='active'))`, a.Credential, a.Scope).Scan(&stamp) != nil {
+	if tx.QueryRowContext(ctx, `SELECT updated_at FROM credentials c WHERE id=? AND scope=? AND (aad_version=1 OR EXISTS (SELECT 1 FROM credential_recipes r WHERE r.id=c.id AND r.state IN ('active','backoff')))`, a.Credential, a.Scope).Scan(&stamp) != nil {
 		return "", "", "", ErrRestricted
 	}
 	if a.generation != "" && a.generation != stamp {
@@ -103,13 +103,34 @@ func (s *Store) Remember(ctx context.Context, a Action, decision string) error {
 	if _, err = tx.ExecContext(ctx, `INSERT INTO credential_rules(rule_id,id,fingerprint,session,expires,operation,caller,scope) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(fingerprint,session) DO UPDATE SET expires=excluded.expires`, rand.Text(), id, hash, session, until, a.Operation, a.Caller, a.Scope); err != nil {
 		return err
 	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO credential_rule_owners(rule_id,owner)
+ SELECT rule_id,? FROM credential_rules WHERE fingerprint=? AND session=?
+ ON CONFLICT(rule_id) DO UPDATE SET owner=excluded.owner`, ruleOwner(a.Principal), hash, session); err != nil {
+		return ErrRestricted
+	}
 	if err = audit(ctx, tx, id, decision); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 func (s *Store) Rules(ctx context.Context) ([]Rule, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT rule_id,id,operation,caller,scope,expires FROM credential_rules WHERE expires=0 OR expires>unixepoch() ORDER BY rule_id`)
+	return s.rules(ctx, "")
+}
+func ruleOwner(p string) string {
+	value := sha256.Sum256([]byte("credential-rule-owner/" + p))
+	return hex.EncodeToString(value[:])
+}
+
+// RulesFor is the remote management view. Only the trusted local operator
+// can inspect and revoke across owners through Rules and RevokeRule.
+func (s *Store) RulesFor(ctx context.Context, principal string) ([]Rule, error) {
+	if principal == "" {
+		return nil, ErrRestricted
+	}
+	return s.rules(ctx, ruleOwner(principal))
+}
+func (s *Store) rules(ctx context.Context, owner string) ([]Rule, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT rule_id,id,operation,caller,scope,expires FROM credential_rules LEFT JOIN credential_rule_owners USING(rule_id) WHERE (expires=0 OR expires>unixepoch()) AND (?='' OR owner=?) ORDER BY rule_id`, owner, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -125,13 +146,22 @@ func (s *Store) Rules(ctx context.Context) ([]Rule, error) {
 	return rules, rows.Err()
 }
 func (s *Store) RevokeRule(ctx context.Context, rule string) error {
+	return s.revokeRule(ctx, rule, "")
+}
+func (s *Store) RevokeRuleFor(ctx context.Context, rule, principal string) error {
+	if principal == "" {
+		return ErrRestricted
+	}
+	return s.revokeRule(ctx, rule, ruleOwner(principal))
+}
+func (s *Store) revokeRule(ctx context.Context, rule, owner string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	var id string
-	if tx.QueryRowContext(ctx, "DELETE FROM credential_rules WHERE rule_id=? RETURNING id", rule).Scan(&id) != nil {
+	if tx.QueryRowContext(ctx, "DELETE FROM credential_rules WHERE rule_id=? AND (?='' OR rule_id IN (SELECT rule_id FROM credential_rule_owners WHERE owner=?)) RETURNING id", rule, owner, owner).Scan(&id) != nil {
 		return ErrRestricted
 	}
 	if err = audit(ctx, tx, id, "rule_revoked"); err != nil {

@@ -351,6 +351,8 @@ func initSchema(db *sql.DB) error {
  rule_id TEXT PRIMARY KEY,id TEXT NOT NULL REFERENCES credentials(id) ON DELETE CASCADE,
  fingerprint TEXT NOT NULL, session TEXT NOT NULL,expires INTEGER NOT NULL, operation TEXT NOT NULL,
  caller TEXT NOT NULL,scope TEXT NOT NULL,UNIQUE(fingerprint,session));
+ CREATE TABLE IF NOT EXISTS credential_rule_owners (
+ rule_id TEXT PRIMARY KEY REFERENCES credential_rules(rule_id) ON DELETE CASCADE, owner TEXT NOT NULL);
  CREATE TRIGGER IF NOT EXISTS credential_generation AFTER UPDATE OF ciphertext ON credentials
  BEGIN DELETE FROM credential_rules WHERE id=OLD.id; END;
  CREATE TABLE IF NOT EXISTS plugin_credentials (
