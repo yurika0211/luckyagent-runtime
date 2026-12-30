@@ -119,6 +119,9 @@ func (r *Retriever) SearchWithConfig(ctx context.Context, query string, config R
 		observation.fallback = true
 	}
 
+	r.indexer.snapshotMu.RLock()
+	defer r.indexer.snapshotMu.RUnlock()
+
 	// Search with a larger pool for MMR
 	fetchK := config.TopK
 	if config.UseMMR || config.UseHybrid {

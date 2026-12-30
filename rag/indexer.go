@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	embedderpkg "github.com/yurika0211/luckyagent-runtime/embedder"
@@ -35,20 +36,37 @@ type IndexStats struct {
 	Sources       map[string]int // source -> count
 }
 
+// The sequence is local to the process, like the context message cache.
+// Independent managers and restored snapshots never share a revision.
+var nextIndexRevision atomic.Uint64
+
 // Indexer processes documents into chunks and stores them in the vector store.
 type Indexer struct {
-	store    VectorStoreBackend
-	embedder embedderpkg.Embedder
-	sqlite   *SQLiteStore // v0.20.0: optional SQLite backend for document persistence
+	// A search reads both vector and chunk storage. Keep it on one snapshot
+	// when persistence replaces those stores together.
+	snapshotMu sync.RWMutex
+	store      VectorStoreBackend
+	embedder   embedderpkg.Embedder
+	sqlite     *SQLiteStore // v0.20.0: optional SQLite backend for document persistence
 
 	mu        sync.RWMutex
 	documents map[string]*Document // docID -> Document
 	chunks    map[string]*Chunk    // chunkID -> Chunk
 	stats     IndexStats
+	revision  uint64
+}
+
+// ContentRevision identifies the current committed index for in-process caches.
+// It is independent of wall clock time, document counts and persisted metadata.
+func (idx *Indexer) ContentRevision() uint64 {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return idx.revision
 }
 
 func NewIndexer(store VectorStoreBackend, embedder embedderpkg.Embedder) *Indexer {
 	indexer := &Indexer{
+		revision:  nextIndexRevision.Add(1),
 		store:     store,
 		embedder:  embedder,
 		documents: make(map[string]*Document),
@@ -192,6 +210,7 @@ func (idx *Indexer) IndexTextContext(ctx context.Context, source, title, content
 	idx.stats.TotalTokens += addedTokens
 	idx.stats.LastIndexed = doc.IndexedAt
 	idx.stats.Sources[source] = len(rawChunks)
+	idx.revision = nextIndexRevision.Add(1)
 
 	return doc, nil
 }
@@ -350,6 +369,7 @@ func (idx *Indexer) RemoveDocument(docID string) bool {
 	idx.stats.DocumentCount = len(idx.documents)
 	idx.stats.ChunkCount = len(idx.chunks)
 	delete(idx.stats.Sources, doc.Path)
+	idx.revision = nextIndexRevision.Add(1)
 
 	return true
 }

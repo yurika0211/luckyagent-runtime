@@ -13,3 +13,19 @@ A retriever suppresses new vector calls for 60 seconds after a structured HTTP 4
 Hybrid searches can still return lexical matches. Vector-only searches return typed errors, including `ErrQueryCooldown` for suppressed calls. Cancellation is propagated. `Retriever.QueryStats` separates accepted searches, calls to Embed, HTTP client attempts observed by native providers (including retries), rejection types, suppression, probes, fallback attempts, lexical hits, empty results, failures and cancellation. A cache hit can have zero HTTP attempts. Third-party transports are opaque.
 
 The optional `LH_RAG_RETRIEVAL_LOG` contains status, admission reason, call/fallback flags, counters and latency. Query hashes, content, source paths, result identifiers, vectors and upstream response bodies are excluded.
+
+## Cache invalidation
+
+Indexer.ContentRevision returns an opaque, process-local revision. A new
+index, successful document replacement, removal or snapshot restore changes
+it under the index lock. A failed write or absent deletion leaves it intact.
+Read the revision before assembling evidence and check it again before
+writing to an in-process cache. Do not persist the revision or use it to
+compare indexes in different processes. Direct writes to the vector backend
+are outside this contract.
+
+JSON snapshot restore replaces the in-memory fallback index as one generation.
+It validates document/chunk references and vector dimensions before publishing.
+A failed restore leaves the current index and ContentRevision intact. SQLite
+restores from its own database on open. Loading a JSON snapshot into a live
+SQLite manager returns an error.
