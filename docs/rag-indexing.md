@@ -23,3 +23,9 @@ Read the revision before assembling evidence and check it again before
 writing to an in-process cache. Do not persist the revision or use it to
 compare indexes in different processes. Direct writes to the vector backend
 are outside this contract.
+
+JSON snapshot restore replaces the in-memory fallback index as one generation.
+It validates document/chunk references and vector dimensions before publishing.
+A failed restore leaves the current index and ContentRevision intact. SQLite
+restores from its own database on open. Loading a JSON snapshot into a live
+SQLite manager returns an error.

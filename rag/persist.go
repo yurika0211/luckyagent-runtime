@@ -47,8 +47,10 @@ func (p *Persistence) Save(m *RAGManager) error {
 	}
 
 	// Collect data from manager components
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.embedderMu.RLock()
+	defer m.embedderMu.RUnlock()
 
 	indexer := m.Indexer()
 	store := m.Store()
@@ -74,8 +76,6 @@ func (p *Persistence) Save(m *RAGManager) error {
 	for k, v := range indexer.stats.Sources {
 		stats.Sources[k] = v
 	}
-	indexer.mu.RUnlock()
-
 	// Get vectors via interface methods
 	ids := store.AllIDs()
 	vectors := make(map[string]*vecEntry, len(ids))
@@ -93,6 +93,7 @@ func (p *Persistence) Save(m *RAGManager) error {
 		}
 	}
 	dim := store.Dimension()
+	indexer.mu.RUnlock()
 
 	data := persistData{
 		Version:   1,
@@ -104,18 +105,21 @@ func (p *Persistence) Save(m *RAGManager) error {
 	}
 
 	// Write to temp file first, then rename for atomicity
-	tmpFile := filepath.Join(p.dir, ".rag-index.tmp")
-	f, err := os.Create(tmpFile)
+	f, err := os.CreateTemp(p.dir, ".rag-index-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}
 
+	tmpFile := f.Name()
+	defer os.Remove(tmpFile)
 	enc := json.NewEncoder(f)
 	if err := enc.Encode(data); err != nil {
 		f.Close()
 		return fmt.Errorf("encode data: %w", err)
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close snapshot: %w", err)
+	}
 
 	// Atomic rename
 	finalPath := filepath.Join(p.dir, "rag-index.json")
@@ -164,47 +168,70 @@ func (p *Persistence) Load(m *RAGManager) (int, error) {
 		return 0, fmt.Errorf("unsupported persistence version: %d", pd.Version)
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	// JSON snapshots are the in-memory fallback. SQLite restores its own
+	// durable tables when opened and must never be partially overwritten here.
+	store, ok := m.Store().(*VectorStore)
+	if !ok {
+		return 0, fmt.Errorf("JSON snapshot restore requires an in-memory index")
+	}
+	m.embedderMu.Lock()
+	defer m.embedderMu.Unlock()
+	staged := NewVectorStore(store.Dimension())
+	if err := pd.validateAndStage(staged); err != nil {
+		return 0, err
+	}
 
 	indexer := m.Indexer()
-	store := m.Store()
+	indexer.snapshotMu.Lock()
+	defer indexer.snapshotMu.Unlock()
+	indexer.mu.Lock()
+	defer indexer.mu.Unlock()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	store.entries = staged.entries
+	indexer.documents = pd.Documents
+	indexer.chunks = pd.Chunks
+	indexer.stats = pd.Stats
+	indexer.revision = nextIndexRevision.Add(1)
+	return len(pd.Documents), nil
+}
 
-	// Restore vectors via interface methods
-	for k, v := range pd.Vectors {
-		vec := make([]float64, len(v.Vector))
-		copy(vec, v.Vector)
-		if err := store.Upsert(k, vec, copyMap(v.Metadata)); err != nil {
-			continue // skip vectors with dimension mismatch
+// Decode and validate the entire candidate before publishing any part of it.
+func (pd *persistData) validateAndStage(staged *VectorStore) error {
+	if pd.Documents == nil || pd.Chunks == nil || pd.Vectors == nil {
+		return fmt.Errorf("snapshot missing documents, chunks or vectors")
+	}
+	owned := make(map[string]bool, len(pd.Chunks))
+	for id, doc := range pd.Documents {
+		if doc == nil || doc.ID != id {
+			return fmt.Errorf("invalid snapshot document %q", id)
+		}
+		for _, cid := range doc.Chunks {
+			if pd.Chunks[cid] == nil || owned[cid] {
+				return fmt.Errorf("invalid snapshot chunk reference %q", cid)
+			}
+			owned[cid] = true
 		}
 	}
-
-	// Restore documents and chunks
-	indexer.mu.Lock()
-	indexer.documents = make(map[string]*Document, len(pd.Documents))
-	for k, v := range pd.Documents {
-		cp := *v
-		cp.Chunks = append([]string{}, v.Chunks...)
-		cp.Metadata = copyMap(v.Metadata)
-		indexer.documents[k] = &cp
+	if len(owned) != len(pd.Chunks) || len(pd.Chunks) != len(pd.Vectors) {
+		return fmt.Errorf("snapshot chunk and vector sets do not match")
 	}
-	indexer.chunks = make(map[string]*Chunk, len(pd.Chunks))
-	for k, v := range pd.Chunks {
-		cp := *v
-		cp.Metadata = copyMap(v.Metadata)
-		indexer.chunks[k] = &cp
+	for cid, c := range pd.Chunks {
+		v := pd.Vectors[cid]
+		if c.ID != cid || v == nil || v.ID != cid {
+			return fmt.Errorf("invalid snapshot chunk or vector %q", cid)
+		}
+		if err := staged.Upsert(cid, v.Vector, v.Metadata); err != nil {
+			return fmt.Errorf("restore vector %q: %w", cid, err)
+		}
 	}
-	indexer.stats = pd.Stats
-	// Rebuild the starting total even for snapshots written without this statistic.
-	indexer.stats.TotalTokens = estimateChunkMapTokens(indexer.chunks)
-	indexer.stats.Sources = make(map[string]int)
-	for k, v := range pd.Stats.Sources {
-		indexer.stats.Sources[k] = v
+	pd.Stats.DocumentCount = len(pd.Documents)
+	pd.Stats.ChunkCount = len(pd.Chunks)
+	pd.Stats.TotalTokens = estimateChunkMapTokens(pd.Chunks)
+	if pd.Stats.Sources == nil {
+		pd.Stats.Sources = make(map[string]int)
 	}
-	indexer.revision = nextIndexRevision.Add(1)
-	indexer.mu.Unlock()
-
-	return len(pd.Documents), nil
+	return nil
 }
 
 // Exists returns true if a persisted index exists on disk.

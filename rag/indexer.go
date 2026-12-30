@@ -42,9 +42,12 @@ var nextIndexRevision atomic.Uint64
 
 // Indexer processes documents into chunks and stores them in the vector store.
 type Indexer struct {
-	store    VectorStoreBackend
-	embedder embedderpkg.Embedder
-	sqlite   *SQLiteStore // v0.20.0: optional SQLite backend for document persistence
+	// A search reads both vector and chunk storage. Keep it on one snapshot
+	// when persistence replaces those stores together.
+	snapshotMu sync.RWMutex
+	store      VectorStoreBackend
+	embedder   embedderpkg.Embedder
+	sqlite     *SQLiteStore // v0.20.0: optional SQLite backend for document persistence
 
 	mu        sync.RWMutex
 	documents map[string]*Document // docID -> Document
