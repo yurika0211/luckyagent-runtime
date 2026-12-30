@@ -120,6 +120,8 @@ github.com/yurika0211/aestus v0.1.1 h1:nxLzfrUyiIIOymd9VhEJ5vXVKZfH4EMFUaVIn8ZLN
 github.com/yurika0211/aestus v0.1.1/go.mod h1:G5DpcroIU6DDPJl80vmWnvWlq0NiueoF3Bh6vZFnB+g=
 github.com/yurika0211/aestus v0.1.2-0.20261223162305-c49fe9453bd9 h1:cveEP5r3PPg4MMS6umALpupY0th8n310mVxpCUPzK44=
 github.com/yurika0211/aestus v0.1.2-0.20261223162305-c49fe9453bd9/go.mod h1:G5DpcroIU6DDPJl80vmWnvWlq0NiueoF3Bh6vZFnB+g=
+github.com/yurika0211/aestus v0.1.2 h1:1ULanid9gXHrQ9YoWU3OC1/KLyXcDJeH6TO/F+Cf2LE=
+github.com/yurika0211/aestus v0.1.2/go.mod h1:G5DpcroIU6DDPJl80vmWnvWlq0NiueoF3Bh6vZFnB+g=
 github.com/yurika0211/luckyagent-api v0.2.8 h1:mjZmKn9YRYG+dzwi36k5tM0VaHyH/4iXL3szsAdkEII=
 github.com/yurika0211/luckyagent-api v0.2.8/go.mod h1:tSNrrNiD4tIusOMIleY2GcnZTepBnn85S1GdRj1bvZ0=
 github.com/yurika0211/luckyagent-gateway v0.2.2 h1:vq4SyWUh9kk1v+uJmn+H5Nev6r/v5Lg1+G3bz3mgTRs=
