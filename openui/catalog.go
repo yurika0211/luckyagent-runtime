@@ -4,6 +4,7 @@
 package openui
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -23,26 +24,31 @@ const (
 	StateStreaming    = "streaming"
 	StateComplete     = "complete"
 	StateWaitingInput = "waiting_input"
+
+	maxOpenUIActionPayloadBytes = 65536
 )
 
 // Spec is one allowed component.
 type Spec struct {
-	Type       string
-	Policy     string
-	Required   []string
-	ArrayProps []string
+	Type        string
+	Policy      string
+	Required    []string
+	AnyRequired []string
+	ArrayProps  []string
 }
 
 var catalog = map[string]Spec{
-	"Table":    {Type: "Table", Policy: PolicyInspect, Required: []string{"columns", "rows"}},
-	"Chart":    {Type: "Chart", Policy: PolicyInspect, Required: []string{"kind", "series"}},
-	"List":     {Type: "List", Policy: PolicyInspect, Required: []string{"items"}},
-	"Actions":  {Type: "Actions", Policy: PolicyMutate, Required: []string{"items"}},
-	"Image":    {Type: "Image", Policy: PolicyInspect, Required: []string{"src"}},
-	"Svg":      {Type: "Svg", Policy: PolicyInspect, Required: []string{"markup"}},
-	"Citation": {Type: "Citation", Policy: PolicyInspect, Required: []string{"source"}},
-	"Map":      {Type: "Map", Policy: PolicyInspect, Required: []string{"points"}},
-	"Markdown": {Type: "Markdown", Policy: PolicyInspect, Required: []string{"text"}},
+	"Table":     {Type: "Table", Policy: PolicyInspect, Required: []string{"columns", "rows"}},
+	"Chart":     {Type: "Chart", Policy: PolicyInspect, Required: []string{"kind", "series"}},
+	"List":      {Type: "List", Policy: PolicyInspect, Required: []string{"items"}},
+	"Actions":   {Type: "Actions", Policy: PolicyMutate, Required: []string{"items"}},
+	"Image":     {Type: "Image", Policy: PolicyInspect, Required: []string{"src"}},
+	"Svg":       {Type: "Svg", Policy: PolicyInspect, Required: []string{"markup"}},
+	"Citation":  {Type: "Citation", Policy: PolicyInspect, Required: []string{"source"}},
+	"Map":       {Type: "Map", Policy: PolicyInspect, Required: []string{"points"}},
+	"Markdown":  {Type: "Markdown", Policy: PolicyInspect, Required: []string{"text"}},
+	"Html":      {Type: "Html", Policy: PolicyInspect, AnyRequired: []string{"html", "markup", "source", "content"}},
+	"WebWidget": {Type: "WebWidget", Policy: PolicyInspect, AnyRequired: []string{"html", "markup", "source", "content"}},
 }
 
 // Lookup returns a catalog spec.
@@ -253,7 +259,7 @@ func FilterDelta(delta Delta) (Delta, []string, error) {
 			dropped = append(dropped, node.Type+"(no id)")
 			continue
 		}
-		if !hasRequired(node.Props, spec.Required) {
+		if !hasRequired(node.Props, spec.Required) || !hasAnyRequired(node.Props, spec.AnyRequired) {
 			dropped = append(dropped, node.Type+"/"+node.ID)
 			continue
 		}
@@ -289,22 +295,42 @@ func hasRequired(props map[string]any, required []string) bool {
 	return true
 }
 
+// hasAnyRequired accepts a node when at least one alternative prop is a
+// non-blank string. Html and WebWidget use it for their interchangeable body
+// fields (html, markup, source, content).
+func hasAnyRequired(props map[string]any, alternatives []string) bool {
+	if len(alternatives) == 0 {
+		return true
+	}
+	if props == nil {
+		return false
+	}
+	for _, key := range alternatives {
+		if text, ok := props[key].(string); ok && strings.TrimSpace(text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // Action is a client intent against one widget. It is not tool execution.
 // Chart fields are optional so older clients keep working. When ChartID is
 // set, the version and operation must be present; the owning service still
 // decides whether that version is current.
 type Action struct {
-	TreeID        string         `json:"tree_id"`
-	WidgetID      string         `json:"widget_id"`
-	Values        map[string]any `json:"values,omitempty"`
-	ActionID      string         `json:"action_id,omitempty"`
-	ChartID       string         `json:"chart_id,omitempty"`
-	SchemaVersion int            `json:"schema_version,omitempty"`
-	DataVersion   int64          `json:"data_version,omitempty"`
-	Operation     string         `json:"operation,omitempty"` // apply | observe
+	TreeID        string          `json:"tree_id"`
+	WidgetID      string          `json:"widget_id"`
+	Values        map[string]any  `json:"values,omitempty"`
+	ActionID      string          `json:"action_id,omitempty"`
+	Payload       json.RawMessage `json:"payload,omitempty"`
+	ChartID       string          `json:"chart_id,omitempty"`
+	SchemaVersion int             `json:"schema_version,omitempty"`
+	DataVersion   int64           `json:"data_version,omitempty"`
+	Operation     string          `json:"operation,omitempty"` // apply | observe | widget operation
 }
 
-// ValidateAction checks identifiers only. Policy is applied by the Agent.
+// ValidateAction checks identifiers, optional payload JSON, and chart contract fields.
+// Policy is applied by the Agent.
 func ValidateAction(action Action) error {
 	if strings.TrimSpace(action.TreeID) == "" {
 		return fmt.Errorf("ui action missing tree_id")
@@ -312,10 +338,25 @@ func ValidateAction(action Action) error {
 	if strings.TrimSpace(action.WidgetID) == "" {
 		return fmt.Errorf("ui action missing widget_id")
 	}
+	trimmedPayload := bytes.TrimSpace(action.Payload)
+	hasPayload := len(trimmedPayload) > 0 && !bytes.Equal(trimmedPayload, []byte("null"))
+	if len(action.Payload) > 0 {
+		if len(action.Payload) > maxOpenUIActionPayloadBytes {
+			return fmt.Errorf("ui action payload exceeds %d bytes", maxOpenUIActionPayloadBytes)
+		}
+		if len(trimmedPayload) == 0 || !json.Valid(trimmedPayload) {
+			return fmt.Errorf("ui action payload must be valid JSON")
+		}
+	}
 	action.ChartID = strings.TrimSpace(action.ChartID)
 	action.Operation = strings.ToLower(strings.TrimSpace(action.Operation))
 	if action.ChartID == "" {
-		if action.SchemaVersion != 0 || action.DataVersion != 0 || action.Operation != "" {
+		if action.SchemaVersion != 0 || action.DataVersion != 0 {
+			return fmt.Errorf("ui action chart fields require chart_id")
+		}
+		if (action.Operation == "apply" || action.Operation == "observe") &&
+			strings.TrimSpace(action.ActionID) == "" &&
+			!hasPayload {
 			return fmt.Errorf("ui action chart fields require chart_id")
 		}
 		return nil

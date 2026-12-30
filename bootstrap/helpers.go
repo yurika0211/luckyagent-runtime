@@ -564,6 +564,10 @@ func behaviorSettings(cfg config.BehaviorConfig) behavior.Settings {
 		task := time.Duration(*cfg.TaskValiditySeconds) * time.Second
 		settings.TaskValidity = &task
 	}
+	if cfg.MaxBatchWindowSeconds != nil {
+		window := time.Duration(*cfg.MaxBatchWindowSeconds) * time.Second
+		settings.MaxBatchWindow = &window
+	}
 	return settings
 }
 

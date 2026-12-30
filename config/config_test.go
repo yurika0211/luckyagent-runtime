@@ -260,6 +260,30 @@ func TestManagerSetQQOfficialProxy(t *testing.T) {
 	}
 }
 
+func TestManagerSetQQOfficialFinalAnswerOnly(t *testing.T) {
+	mgr, err := NewManager()
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if mgr.Get().MsgGateway.QQOfficial.FinalAnswerOnly {
+		t.Fatal("QQ Official final_answer_only default = true, want false")
+	}
+
+	if err := mgr.Set("msg_gateway.qqofficial.final_answer_only", "true"); err != nil {
+		t.Fatalf("Set QQ Official final_answer_only: %v", err)
+	}
+	if !mgr.Get().MsgGateway.QQOfficial.FinalAnswerOnly {
+		t.Error("QQ Official final_answer_only = false, want true")
+	}
+
+	if err := mgr.Set("msg_gateway.qqofficial.final_answer_only", "false"); err != nil {
+		t.Fatalf("Reset QQ Official final_answer_only: %v", err)
+	}
+	if mgr.Get().MsgGateway.QQOfficial.FinalAnswerOnly {
+		t.Error("QQ Official final_answer_only = true after reset, want false")
+	}
+}
+
 func TestDefaultFeishuConfig(t *testing.T) {
 	cfg := DefaultConfig().MsgGateway.Feishu
 	if cfg.ListenAddr != "127.0.0.1:6710" {

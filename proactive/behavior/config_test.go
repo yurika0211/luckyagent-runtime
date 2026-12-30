@@ -46,6 +46,25 @@ func TestDefaultJSONDoesNotContainTheExampleBatchSize(t *testing.T) {
 	}
 }
 
+func TestExplicitMaxBatchWindowMustBePositive(t *testing.T) {
+	size, tokens, conc := 7, 1000, 1
+	ttl, valid, task := time.Minute, time.Minute, time.Hour
+	settings := Settings{
+		Enabled: true, BatchSize: &size, EventTTL: &ttl, IntentValid: &valid,
+		TaskValidity: &task, DailyTokenLimit: &tokens, BackgroundMaxConcurrency: &conc,
+	}
+	for _, window := range []time.Duration{0, -time.Second} {
+		settings.MaxBatchWindow = &window
+		if err := settings.Validate(); err == nil || !strings.Contains(err.Error(), "max_batch_window_seconds") {
+			t.Fatalf("window %v: %v", window, err)
+		}
+	}
+	settings.MaxBatchWindow = nil
+	if err := settings.Validate(); err != nil {
+		t.Fatalf("omitted window should use runtime default: %v", err)
+	}
+}
+
 func TestCompleteSettingsRunTheLoop(t *testing.T) {
 	size, tokens, conc := 7, 1000, 1
 	ttl, valid, task := time.Minute, time.Minute, time.Hour

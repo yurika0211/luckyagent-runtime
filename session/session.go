@@ -3,6 +3,7 @@ package session
 import (
 	"bufio"
 	"bytes"
+	crand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,7 +83,8 @@ type CompactTrace struct {
 
 // Session 代表一次对话会话
 type Session struct {
-	mu sync.RWMutex
+	credentialIncarnation string
+	mu                    sync.RWMutex
 	// saveMu serializes transcript mutations, persistence and deletion. Acquire
 	// it before loadMu or mu; callers already holding it use the *Locked helpers.
 	saveMu         sync.Mutex
@@ -1148,18 +1150,18 @@ type sessionMetadata struct {
 	Recap             string         `json:"recap,omitempty"`
 	RecapUpdatedAt    *time.Time     `json:"recap_updated_at,omitempty"`
 	Recaps            []SessionRecap `json:"recaps,omitempty"`
-	ID                string       `json:"id"`
-	Title             string       `json:"title"`
-	AgentRole         string       `json:"agent_role,omitempty"`
-	AgentSystemPrompt string       `json:"agent_system_prompt,omitempty"`
-	Pinned            bool         `json:"pinned,omitempty"`
-	Project           string       `json:"project,omitempty"`
-	MessageCount      int          `json:"message_count"`
-	CreatedAt         time.Time    `json:"created_at"`
-	UpdatedAt         time.Time    `json:"updated_at"`
-	ByteSize          int64        `json:"byte_size"`
-	Format            string       `json:"format"`
-	ShellContext      ShellContext `json:"shell_context,omitempty"`
+	ID                string         `json:"id"`
+	Title             string         `json:"title"`
+	AgentRole         string         `json:"agent_role,omitempty"`
+	AgentSystemPrompt string         `json:"agent_system_prompt,omitempty"`
+	Pinned            bool           `json:"pinned,omitempty"`
+	Project           string         `json:"project,omitempty"`
+	MessageCount      int            `json:"message_count"`
+	CreatedAt         time.Time      `json:"created_at"`
+	UpdatedAt         time.Time      `json:"updated_at"`
+	ByteSize          int64          `json:"byte_size"`
+	Format            string         `json:"format"`
+	ShellContext      ShellContext   `json:"shell_context,omitempty"`
 }
 
 func sessionMetadataPath(dir, id string) string {
@@ -1211,6 +1213,16 @@ func NewManager(dir string) (*Manager, error) {
 	}
 
 	return m, nil
+}
+
+// Close releases the optional SQLite metadata index. The owner must finish
+// session writes and stop background users before calling Close. Borrowers
+// should leave shutdown to the owner. sql.DB.Close is safe to call again.
+func (m *Manager) Close() error {
+	if m == nil {
+		return nil
+	}
+	return m.index.Close()
 }
 
 // loadFromDisk 从磁盘加载所有会话（仅元数据，消息按需加载）。
@@ -2340,4 +2352,14 @@ func extractJSONCodeFence(md string) string {
 		return strings.TrimSpace(rest)
 	}
 	return strings.TrimSpace(rest[:end])
+}
+
+// CredentialIncarnation is deliberately absent from session serialization.
+func (s *Session) CredentialIncarnation() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.credentialIncarnation == "" {
+		s.credentialIncarnation = crand.Text()
+	}
+	return s.credentialIncarnation
 }

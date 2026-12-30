@@ -18,10 +18,12 @@ func TestBehaviorConfigSurvivesSaveAndReload(t *testing.T) {
 	tokens := 1000
 	conc := 1
 	output := 128
+	window := int64(900)
 	cfg.Behavior = BehaviorConfig{
 		Enabled: true, BatchSize: &size, EventTTLSeconds: &ttl, IntentValidSeconds: &valid,
 		TaskValiditySeconds: &task, DailyTokenLimit: &tokens, BackgroundMaxConcurrency: &conc,
-		ScopeID: "user-1", UploadEnabled: true, Model: "configured-model",
+		MaxBatchWindowSeconds: &window,
+		ScopeID:               "user-1", UploadEnabled: true, Model: "configured-model",
 		MaxOutputTokens: &output, ListenAddr: "127.0.0.1:8766", Token: "desktop-bearer",
 	}
 	manager.SetConfig(cfg)
@@ -47,5 +49,8 @@ func TestBehaviorConfigSurvivesSaveAndReload(t *testing.T) {
 	}
 	if got.MaxOutputTokens == nil || *got.MaxOutputTokens != 128 || got.ListenAddr != "127.0.0.1:8766" || got.Token != "desktop-bearer" {
 		t.Fatalf("reservation fields lost: %+v", got)
+	}
+	if got.MaxBatchWindowSeconds == nil || *got.MaxBatchWindowSeconds != 900 {
+		t.Fatalf("batch window lost: %+v", got.MaxBatchWindowSeconds)
 	}
 }

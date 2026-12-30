@@ -35,6 +35,8 @@ func (n *Ingress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n.grant(w, r)
 	case "/behavior/grant/status":
 		n.grantStatus(w, r)
+	case "/behavior/status":
+		n.queueStatus(w, r)
 	case "/behavior/events":
 		n.event(w, r)
 	default:
@@ -193,6 +195,22 @@ func (n *Ingress) grantStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, map[string]any{
 		"source": source, "generation": generation, "authorized": authorized, "paused": paused,
+	})
+}
+
+func (n *Ingress) queueStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	stats, err := n.Store.OpenStats(r.Context(), n.ScopeID, time.Now().UTC())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"open_events":                   stats.Count,
+		"oldest_open_event_age_seconds": int64(stats.OldestAge.Seconds()),
 	})
 }
 

@@ -82,7 +82,7 @@ func (m *RAGManager) ReconfigureEmbedder(next embedderpkg.Embedder) error {
 	}
 	m.embedder = next
 	m.indexer.embedder = next
-	m.retriever.embedder = next
+	m.retriever.replaceEmbedder(next)
 	if store, ok := m.store.(*SQLiteStore); ok {
 		fingerprint := fmt.Sprintf("%s|%s|%d", next.Name(), next.Model(), nextDim)
 		if err := store.SetEmbeddingFingerprint(fingerprint); err != nil {
@@ -424,14 +424,14 @@ func (m *RAGManager) IndexFileWithGraph(ctx context.Context, path string) (*Docu
 
 	// 2. 如果启用了图谱，提取实体和关系
 	if m.graph != nil && m.graphExtractor != nil {
-		m.mu.RLock()
+		m.indexer.mu.RLock()
 		chunks := make([]*Chunk, 0, len(doc.Chunks))
 		for _, chunkID := range doc.Chunks {
 			if chunk, exists := m.indexer.chunks[chunkID]; exists {
 				chunks = append(chunks, chunk)
 			}
 		}
-		m.mu.RUnlock()
+		m.indexer.mu.RUnlock()
 
 		// 批量提取（简化版：顺序提取）
 		for _, chunk := range chunks {
@@ -467,14 +467,14 @@ func (m *RAGManager) IndexTextWithGraph(ctx context.Context, source, title, cont
 
 	// 2. 如果启用了图谱，提取实体和关系
 	if m.graph != nil && m.graphExtractor != nil {
-		m.mu.RLock()
+		m.indexer.mu.RLock()
 		chunks := make([]*Chunk, 0, len(doc.Chunks))
 		for _, chunkID := range doc.Chunks {
 			if chunk, exists := m.indexer.chunks[chunkID]; exists {
 				chunks = append(chunks, chunk)
 			}
 		}
-		m.mu.RUnlock()
+		m.indexer.mu.RUnlock()
 
 		// 批量提取（简化版：顺序提取）
 		for _, chunk := range chunks {

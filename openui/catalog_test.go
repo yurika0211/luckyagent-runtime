@@ -130,3 +130,61 @@ func TestFilterDeltaDropsInvalidChartContract(t *testing.T) {
 		t.Fatalf("dropped=%#v", dropped)
 	}
 }
+
+func TestFilterDeltaAcceptsHtmlAndWebWidgetBodyAliases(t *testing.T) {
+	for _, nodeType := range []string{"Html", "WebWidget"} {
+		for _, field := range []string{"html", "markup", "source", "content"} {
+			t.Run(nodeType+"/"+field, func(t *testing.T) {
+				delta, dropped, err := FilterDelta(Delta{TreeID: "t1", State: StateComplete, Nodes: []Node{{
+					ID: "widget", Type: nodeType,
+					Props: map[string]any{field: "<p>hello</p>", "title": "示例"},
+				}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(dropped) != 0 {
+					t.Fatalf("dropped=%#v", dropped)
+				}
+				if len(delta.Nodes) != 1 || delta.Nodes[0].Type != nodeType || delta.Nodes[0].ID != "widget" {
+					t.Fatalf("nodes=%#v", delta.Nodes)
+				}
+				if delta.Nodes[0].Policy != PolicyInspect {
+					t.Fatalf("policy=%s", delta.Nodes[0].Policy)
+				}
+				if delta.Nodes[0].Props["title"] != "示例" {
+					t.Fatalf("props=%#v", delta.Nodes[0].Props)
+				}
+			})
+		}
+	}
+}
+
+func TestFilterDeltaDropsHtmlAndWebWidgetWithoutBody(t *testing.T) {
+	cases := []struct {
+		name  string
+		props map[string]any
+	}{
+		{name: "nil props"},
+		{name: "blank html", props: map[string]any{"html": "   "}},
+		{name: "non-string content", props: map[string]any{"content": []any{}}},
+		{name: "unrelated prop", props: map[string]any{"title": "只有标题"}},
+	}
+	for _, tc := range cases {
+		for _, nodeType := range []string{"Html", "WebWidget"} {
+			t.Run(nodeType+"/"+tc.name, func(t *testing.T) {
+				delta, dropped, err := FilterDelta(Delta{TreeID: "t1", State: StateComplete, Nodes: []Node{{
+					ID: "widget", Type: nodeType, Props: tc.props,
+				}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(delta.Nodes) != 0 {
+					t.Fatalf("kept=%#v", delta.Nodes)
+				}
+				if len(dropped) != 1 || dropped[0] != nodeType+"/widget" {
+					t.Fatalf("dropped=%#v", dropped)
+				}
+			})
+		}
+	}
+}

@@ -145,3 +145,7 @@ the sidecar count still fails instead of hiding a lost message. A full rewrite
 records the new window while it encodes the replacement, so the old byte
 positions are not reused. Legacy Markdown keeps its existing tail cache and
 does not require this offset.
+
+## Index lifetime
+
+A caller that successfully constructs a session Manager owns its optional SQLite metadata index. Finish session writes and stop users before calling Close. Closing again is safe. A borrowed manager stays with its original owner. Runtime bootstrap closes the manager after its services have stopped, including on failed construction. Close does not delete session data or replace explicit save operations.

@@ -7,6 +7,11 @@ import (
 	"time"
 )
 
+// DefaultMaxBatchWindow is the hard deadline for sealing a partial batch when
+// max_batch_window_seconds is omitted. Without a deadline, a low-frequency
+// stream that never reaches batch_size stays unsealed forever.
+const DefaultMaxBatchWindow = 15 * time.Minute
+
 // Settings is the explicit configuration for the behavior pipeline. A nil
 // duration or a nil limit means the field was not set. This package does not
 // fill those from the discussion example of 20.
@@ -19,7 +24,10 @@ type Settings struct {
 	DailyTokenLimit          *int           `json:"daily_token_limit,omitempty"`
 	BackgroundMaxConcurrency *int           `json:"background_max_concurrency,omitempty"`
 	MaxBatchWindow           *time.Duration `json:"max_batch_window,omitempty"`
-	MinActiveSec             *int64         `json:"min_active_sec,omitempty"`
+	// MinActiveSec is retained for configuration compatibility. MaxBatchWindow
+	// is a hard deadline for any non-empty batch, so activity duration no longer
+	// gates sealing.
+	MinActiveSec *int64 `json:"min_active_sec,omitempty"`
 }
 
 // Validate reports every missing required field when Enabled is true. When
@@ -48,10 +56,23 @@ func (s Settings) Validate() error {
 	if s.BackgroundMaxConcurrency == nil || *s.BackgroundMaxConcurrency <= 0 {
 		missing = append(missing, "background_max_concurrency")
 	}
+	if s.MaxBatchWindow != nil && *s.MaxBatchWindow <= 0 {
+		missing = append(missing, "max_batch_window_seconds must be positive")
+	}
 	if len(missing) == 0 {
 		return nil
 	}
 	return fmt.Errorf("behavior: enabled but missing %s", strings.Join(missing, ", "))
+}
+
+// withDefaults resolves optional settings that have a safe runtime default.
+// Explicit zero or negative values are preserved so Validate can reject them.
+func (s Settings) withDefaults() Settings {
+	if s.MaxBatchWindow == nil {
+		window := DefaultMaxBatchWindow
+		s.MaxBatchWindow = &window
+	}
+	return s
 }
 
 // LoopRuns is false unless the pipeline is enabled and the required numbers

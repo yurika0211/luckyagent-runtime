@@ -98,7 +98,7 @@ func (p *OllamaProvider) Chat(ctx context.Context, messages []Message) (*Respons
 	req = req.WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := observedRequest(http.DefaultClient, req)
 	if err != nil {
 		return nil, fmt.Errorf("ollama: send request: %w", err)
 	}
@@ -110,6 +110,9 @@ func (p *OllamaProvider) Chat(ctx context.Context, messages []Message) (*Respons
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		if observingBackground(ctx) {
+			return nil, fmt.Errorf("API error %d", resp.StatusCode)
+		}
 		return nil, fmt.Errorf("ollama: API error %d: %s", resp.StatusCode, string(respBody))
 	}
 
