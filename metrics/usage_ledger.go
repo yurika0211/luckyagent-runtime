@@ -1,9 +1,8 @@
 package metrics
 
 import (
-	"bufio"
+	"crypto/rand"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -20,8 +18,6 @@ const (
 	maxInMemoryUsageRecords   = 100000
 	usageScannerMaxLineBytes  = 1024 * 1024
 )
-
-var usageRecordSeq atomic.Uint64
 
 // UsageRecord captures token, latency, tool, and cost telemetry for one model invocation.
 type UsageRecord struct {
@@ -66,6 +62,7 @@ type UsageBucket struct {
 
 // UsageInsightsReport summarizes usage across totals, models, providers, timeline, and sessions.
 type UsageInsightsReport struct {
+	Stale       bool          `json:"stale,omitempty"` // A refresh failed; totals use the last complete snapshot.
 	Window      string        `json:"window"`
 	GeneratedAt time.Time     `json:"generated_at"`
 	Totals      UsageBucket   `json:"totals"`
@@ -80,8 +77,7 @@ type UsageLedger struct {
 	mu           sync.Mutex
 	path         string
 	maxFileBytes int64
-	fileSize     int64
-	records      []UsageRecord
+	usageSnapshot
 }
 
 // OpenUsageLedger opens or initializes a durable JSONL UsageLedger at path.
@@ -102,28 +98,9 @@ func OpenUsageLedger(path string, maxFileBytes int64) (*UsageLedger, error) {
 		maxFileBytes: maxFileBytes,
 	}
 
-	// Load rotated backup whenever it exists (even if the active file is absent after a crash),
-	// then load the active file if present.
-	backupPath := resolved + ".1"
-	if _, err := os.Stat(backupPath); err == nil {
-		if err := ledger.loadFile(backupPath); err != nil {
-			return nil, err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("stat usage ledger backup: %w", err)
+	if err := ledger.refreshForRead(); err != nil {
+		return nil, fmt.Errorf("read usage ledger: %w", err)
 	}
-
-	info, statErr := os.Stat(resolved)
-	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return nil, fmt.Errorf("stat usage ledger: %w", statErr)
-	}
-	if statErr == nil {
-		ledger.fileSize = info.Size()
-		if err := ledger.loadFile(resolved); err != nil {
-			return nil, err
-		}
-	}
-
 	return ledger, nil
 }
 
@@ -146,37 +123,8 @@ func resolveLedgerPath(path string) (string, error) {
 	return filepath.Clean(trimmed), nil
 }
 
-func (l *UsageLedger) loadFile(filePath string) error {
-	f, err := os.Open(filePath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("open usage ledger %q: %w", filePath, err)
-	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), usageScannerMaxLineBytes)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var rec UsageRecord
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			// Skip corrupted partial lines instead of failing startup.
-			continue
-		}
-		l.appendInMemory(rec)
-	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("read usage ledger %q: %w", filePath, err)
-	}
-	return nil
-}
-
-// Append persists one UsageRecord to the JSONL file (rotating when maxFileBytes is exceeded).
+// Append persists one record. An explicit ID is first-write-wins while
+// retained in the bounded active + backup snapshot. Omit ID for independent events.
 func (l *UsageLedger) Append(rec UsageRecord) error {
 	if l == nil {
 		return fmt.Errorf("nil usage ledger")
@@ -190,8 +138,7 @@ func (l *UsageLedger) Append(rec UsageRecord) error {
 		rec.TotalTokens = rec.PromptTokens + rec.CompletionTokens
 	}
 	if strings.TrimSpace(rec.ID) == "" {
-		seq := usageRecordSeq.Add(1)
-		rec.ID = fmt.Sprintf("u-%d-%d", rec.Timestamp.UnixNano(), seq)
+		rec.ID = "u-" + rand.Text()
 	}
 
 	raw, err := json.Marshal(rec)
@@ -200,20 +147,45 @@ func (l *UsageLedger) Append(rec UsageRecord) error {
 	}
 	line := append(raw, '\n')
 
+	if len(line) > usageScannerMaxLineBytes {
+		return fmt.Errorf("usage record exceeds %d bytes", usageScannerMaxLineBytes)
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
-
-	if l.fileSize > 0 && l.fileSize+int64(len(line)) > l.maxFileBytes {
-		if err := l.rotateLocked(); err != nil {
+	lock, err := l.acquire(true)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := l.refreshLocked(); err != nil {
+		return err
+	}
+	if l.ids[usageID(rec.ID)] != 0 {
+		return nil
+	}
+	size := int64(len(line))
+	if l.unterminated {
+		size++
+	}
+	if l.active != nil && l.active.Size() > 0 && l.active.Size()+size > l.maxFileBytes {
+		if err := os.Rename(l.path, l.path+".1"); err != nil {
+			return fmt.Errorf("rotate usage ledger: %w", err)
+		}
+		if err := l.refreshLocked(); err != nil {
 			return err
 		}
+	}
+	if l.unterminated {
+		line = append([]byte{'\n'}, line...)
 	}
 
 	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("open usage ledger for append: %w", err)
 	}
-	n, writeErr := f.Write(line)
+	_, writeErr := f.Write(line)
+	info, statErr := f.Stat()
 	closeErr := f.Close()
 	if writeErr != nil {
 		return fmt.Errorf("write usage record: %w", writeErr)
@@ -222,30 +194,12 @@ func (l *UsageLedger) Append(rec UsageRecord) error {
 		return fmt.Errorf("close usage ledger: %w", closeErr)
 	}
 
-	l.fileSize += int64(n)
-	l.appendInMemory(rec)
+	if statErr != nil {
+		return fmt.Errorf("stat appended usage ledger: %w", statErr)
+	}
+	l.active, l.unterminated = info, false
+	l.appendRecord(rec)
 	return nil
-}
-
-func (l *UsageLedger) rotateLocked() error {
-	backupPath := l.path + ".1"
-	if err := os.Remove(backupPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove previous usage backup: %w", err)
-	}
-	if err := os.Rename(l.path, backupPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("rotate usage ledger: %w", err)
-	}
-	l.fileSize = 0
-	return nil
-}
-
-func (l *UsageLedger) appendInMemory(rec UsageRecord) {
-	l.records = append(l.records, rec)
-	if len(l.records) > maxInMemoryUsageRecords {
-		trim := len(l.records) / 2
-		copy(l.records, l.records[trim:])
-		l.records = l.records[:len(l.records)-trim]
-	}
 }
 
 // QueryInsights aggregates matching UsageRecords into totals, model, provider, timeline, and session buckets.
@@ -263,8 +217,9 @@ func (l *UsageLedger) QueryInsights(q UsageInsightsQuery) UsageInsightsReport {
 	cutoff := maxTimePtr(windowCutoff, q.Since)
 
 	l.mu.Lock()
-	snapshot := make([]UsageRecord, len(l.records))
-	copy(snapshot, l.records)
+	stale := l.refreshForRead() != nil
+	// Published records are immutable, including when the retention window slides.
+	snapshot := l.records
 	l.mu.Unlock()
 
 	sessionFilter := strings.TrimSpace(q.SessionID)
@@ -318,6 +273,7 @@ func (l *UsageLedger) QueryInsights(q UsageInsightsQuery) UsageInsightsReport {
 	}
 
 	return UsageInsightsReport{
+		Stale:       stale,
 		Window:      windowLabel,
 		GeneratedAt: now,
 		Totals:      totals.finalize(),

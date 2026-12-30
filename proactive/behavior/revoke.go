@@ -105,6 +105,28 @@ func (s *Store) RequestProactivePause(ctx context.Context, taskID string, now ti
 	return err
 }
 
+// CanReadTaskBinding checks the original collection authorization for an
+// already recorded result. Current intent and snapshot expiry control new
+// execution and notifications. They do not invalidate a completed result.
+func (s *Store) CanReadTaskBinding(ctx context.Context, b ProactiveTaskBinding) (bool, error) {
+	if b.ScopeID == "" || b.GrantSource == "" || b.GrantGeneration == 0 {
+		return false, nil
+	}
+	var batchID string
+	if b.GrantSource == "mixed" {
+		err := s.db.QueryRowContext(ctx, `SELECT source_batch_id FROM intent_snapshots WHERE scope_id = ? AND seq = ?`,
+			b.ScopeID, b.SnapshotSeq).Scan(&batchID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	ok, _, err := s.verifyBatchGrantsActive(ctx, b.ScopeID, batchID, b.GrantSource, b.GrantDeviceID, b.GrantGeneration)
+	return ok, err
+}
+
 // CanResumeSnapshot verifies that a snapshot still exists, has not expired,
 // belongs to a currently authorized unpaused grant of the exact same generation,
 // AND still matches the current valid head snapshot (either same seq or matching

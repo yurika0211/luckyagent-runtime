@@ -20,6 +20,21 @@ const effectiveState = "CASE WHEN state='active' AND expires!=0 AND expires<=uni
 // PutConfirmed is the masked user input boundary. Ordinary kinds retain the
 // legacy storage format and never opt in to cross-session disclosure.
 func (s *Store) PutConfirmed(ctx context.Context, id, kind, scope string, b []byte) error {
+	ctx = context.WithValue(ensureContext(ctx), createOnly{}, true)
+	if strings.TrimSpace(kind) == NetEaseMailKind {
+		normalized, err := NormalizeScope(scope)
+		if err != nil || normalized != NetEaseMailScope {
+			return ErrProfile
+		}
+		return s.ImportNetEaseMail(ctx, id, b)
+	}
+	if strings.TrimSpace(kind) == tencentMapAuth {
+		normalized, err := NormalizeScope(scope)
+		if err != nil || normalized != TencentMapScope {
+			return ErrProfile
+		}
+		return s.ImportTencentMapKey(ctx, id, b)
+	}
 	if strings.TrimSpace(kind) != "managed_http" {
 		return s.PutBytes(ctx, id, kind, scope, b)
 	}
@@ -64,12 +79,13 @@ type OAuthGrant struct {
 	Expires    time.Time `json:"expires_at"`
 }
 type envelope struct {
-	Recipe   Recipe      `json:"recipe"`
-	OAuth    *OAuthGrant `json:"oauth,omitempty"`
-	Value    string      `json:"value,omitempty"`
-	State    string      `json:"state,omitempty"`
-	Retry    time.Time   `json:"retry_at,omitempty"`
-	Failures int         `json:"failures,omitempty"`
+	Recipe   Recipe        `json:"recipe"`
+	OAuth    *OAuthGrant   `json:"oauth,omitempty"`
+	Mail     *mailIdentity `json:"mail,omitempty"`
+	Value    string        `json:"value,omitempty"`
+	State    string        `json:"state,omitempty"`
+	Retry    time.Time     `json:"retry_at,omitempty"`
+	Failures int           `json:"failures,omitempty"`
 }
 
 var label = regexp.MustCompile(`^[\pL\pN_.-]{2,48}$`)
@@ -86,13 +102,37 @@ func (e envelope) valid(id string) bool {
 	}
 	public, _ := json.Marshal(r)
 	leaks := func(v string) bool { return v != "" && (bytes.Contains(public, []byte(v)) || strings.Contains(id, v)) }
+	if r.Auth == neteaseMailAuth {
+		return e.Mail.valid() && e.OAuth == nil && e.Value == "" && !leaks(e.Mail.Account) && !leaks(e.Mail.ClientCode)
+	}
+	if e.Mail != nil {
+		return false
+	}
+	if r.Auth == googleAuth {
+		return e.validGoogle(leaks)
+	}
 	if e.OAuth == nil {
 		return validToken(e.Value) && !leaks(e.Value)
 	}
 	g := e.OAuth
 	return g.validProvider() && g.TokenType == "Bearer" && r.Auth == "bearer" && e.Value == "" && validToken(g.Access) && !leaks(g.Access) && (g.Refresh == "" || validToken(g.Refresh) && !leaks(g.Refresh)) && !g.Expires.IsZero()
 }
+func (e envelope) kind() string {
+	if e.Recipe.Auth == neteaseMailAuth {
+		return NetEaseMailKind
+	}
+	return "managed_http"
+}
 func (r Recipe) valid() bool {
+	if r.Auth == neteaseMailAuth {
+		return r == neteaseMailRecipe()
+	}
+	if r.Auth == googleAuth {
+		return r == googleRecipe(r.Service)
+	}
+	if r.Auth == tencentMapAuth {
+		return r == tencentMapRecipe()
+	}
 	if !label.MatchString(r.Alias) || !label.MatchString(r.Service) || !label.MatchString(r.Purpose) || !label.MatchString(r.Scope) || !domain.MatchString(r.Host) || !pathLabel.MatchString(r.Path) || (r.Method != "GET" && r.Method != "HEAD") || (r.Auth != "bearer" && r.Auth != "api_key") {
 		return false
 	}
@@ -115,7 +155,7 @@ func (s *Store) ImportHTTP(ctx context.Context, id string, b []byte) error {
 	var e envelope
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
-	if len(b) > 65536 || dec.Decode(&e) != nil || dec.Decode(new(any)) != io.EOF || !e.valid(id) || e.State != "" || e.Failures != 0 || !e.Retry.IsZero() {
+	if len(b) > 65536 || dec.Decode(&e) != nil || dec.Decode(new(any)) != io.EOF || !e.valid(id) || (e.Recipe.Auth == googleAuth || e.Recipe.Auth == tencentMapAuth || e.Recipe.Auth == neteaseMailAuth) || e.State != "" || e.Failures != 0 || !e.Retry.IsZero() {
 		return ErrProfile
 	}
 	e.State = "active"
@@ -136,12 +176,28 @@ func (s *Store) save(ctx context.Context, tx *sql.Tx, id string, e envelope, eve
 	}
 	defer zero(data)
 	r := e.Recipe
-	if err = s.write(ctx, tx, id, "managed_http", r.Scope, data, managedVersion); err != nil {
+	var previous string
+	if event == "import" {
+		if _, err = tx.ExecContext(ctx, `UPDATE plugin_credentials SET grant_json=json_set(grant_json,'$.state','revoked') WHERE id=?`, id); err != nil {
+			return err
+		}
+	} else if err = tx.QueryRowContext(ctx, "SELECT updated_at FROM credentials WHERE id=?", id).Scan(&previous); err != nil {
 		return err
+	}
+	if previous != "" {
+		ctx = context.WithValue(ctx, expectedGeneration{}, previous)
+	}
+	if err = s.write(ctx, tx, id, e.kind(), r.Scope, data, managedVersion); err != nil {
+		return err
+	}
+	if previous != "" {
+		if _, err = tx.ExecContext(ctx, "UPDATE plugin_credentials SET stamp=(SELECT updated_at FROM credentials WHERE id=?) WHERE id=? AND stamp=?", id, id, previous); err != nil {
+			return err
+		}
 	}
 	profile, _ := json.Marshal(r)
 	var expires int64
-	if e.OAuth != nil {
+	if e.OAuth != nil && !e.OAuth.Expires.IsZero() {
 		expires = e.OAuth.Expires.Unix()
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO credential_recipes VALUES(?,?,?,?,?,?)", id, strings.ToLower(r.Service), strings.ToLower(r.Purpose), string(profile), e.State, expires); err != nil {
@@ -168,10 +224,10 @@ func (s *Store) FindRecipe(ctx context.Context, session, q, scope string) (strin
 		return "", err
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.profile,`+effectiveState+` FROM credential_recipes r JOIN credentials c USING(id)
- WHERE c.scope=? AND c.aad_version=2 AND (r.service=? OR r.purpose=? OR
+ WHERE c.scope=? AND c.aad_version=2 AND c.kind='managed_http' AND (r.service=? OR r.purpose=? OR
  (r.id=? AND c.updated_at=? AND r.state='active' AND NOT EXISTS(
  SELECT 1 FROM credential_recipes rr JOIN credentials cc USING(id)
- WHERE cc.scope=? AND (rr.service=? OR rr.purpose=?))))
+ WHERE cc.scope=? AND cc.kind='managed_http' AND (rr.service=? OR rr.purpose=?))))
  ORDER BY r.id LIMIT 3`, scope, q, q, id, stamp, scope, q, q)
 	if err != nil {
 		return "", err
@@ -191,7 +247,18 @@ func (s *Store) FindRecipe(ctx context.Context, session, q, scope string) (strin
 		if r.Auth == "api_key" {
 			field = "X-API-Key"
 		}
-		out = append(out, map[string]string{"credential_ref": id, "name": r.Alias, "description": r.Purpose, "service": r.Service, "credential_scope": r.Scope, "auth_type": r.Auth, "field": field, "method": r.Method, "url_template": "https://" + r.Host + r.Path, "state": state})
+		item := map[string]string{"credential_ref": id, "name": r.Alias, "description": r.Purpose, "service": r.Service, "credential_scope": r.Scope, "auth_type": r.Auth, "state": state}
+		if r.Auth == googleAuth {
+			item["field"] = "仅限 Google 宿主只读代理"
+		} else if r.Auth == tencentMapAuth {
+			item["operation"] = TencentMapStatus
+			item["field"] = "仅限腾讯地图宿主代理"
+		} else {
+			item["field"] = field
+			item["method"] = r.Method
+			item["url_template"] = "https://" + r.Host + r.Path
+		}
+		out = append(out, item)
 	}
 	if err = rows.Err(); err != nil {
 		return "", err
@@ -206,5 +273,5 @@ func (s *Store) FindRecipe(ctx context.Context, session, q, scope string) (strin
 }
 
 func (r Recipe) allows(req *http.Request, auth string) bool {
-	return req != nil && req.URL != nil && req.Method == r.Method && req.URL.String() == "https://"+r.Host+r.Path && auth == r.Auth && (req.Host == "" || req.Host == r.Host) && req.ContentLength == 0
+	return r.Auth != googleAuth && r.Auth != tencentMapAuth && r.Auth != neteaseMailAuth && req != nil && req.URL != nil && req.Method == r.Method && req.URL.String() == "https://"+r.Host+r.Path && auth == r.Auth && (req.Host == "" || req.Host == r.Host) && req.ContentLength == 0
 }
